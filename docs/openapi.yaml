@@ -1,0 +1,138 @@
+openapi: 3.0.3
+info:
+  title: RDAP API
+  version: 1.0.0
+  description: Look up public domain registration information.
+servers:
+  - url: /
+paths:
+  /api/v1/rdap:
+    get:
+      operationId: lookupDomain
+      summary: Look up a domain's RDAP record
+      description: The lookup uses the registrable domain. For example, www.example.co.uk becomes example.co.uk.
+      parameters:
+        - name: domain
+          in: query
+          required: true
+          description: A domain name or HTTP(S) URL. Specify the parameter only once.
+          schema:
+            type: string
+            maxLength: 2048
+          example: example.com
+      responses:
+        '200':
+          description: The RDAP record for the registrable domain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Registration'
+        '400':
+          description: The parameter is missing, empty, too long, repeated, or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LookupError'
+              example:
+                error:
+                  code: invalid_domain
+                  message: Enter a domain name or URL.
+        '404':
+          description: The RDAP service found no record for this domain. Registration availability is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LookupError'
+              example:
+                error:
+                  code: not_found
+                  message: The RDAP service found no record for this domain.
+        '422':
+          description: The IANA directory lists no HTTPS RDAP service for this extension.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LookupError'
+              example:
+                error:
+                  code: unsupported_extension
+                  message: The IANA directory lists no HTTPS RDAP service for this extension.
+        '502':
+          description: The RDAP lookup failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LookupError'
+              example:
+                error:
+                  code: rdap_unavailable
+                  message: The RDAP service is temporarily unavailable. Try again in a moment.
+components:
+  schemas:
+    Registration:
+      title: RDAP record
+      type: object
+      required: [domain, unicodeName, registrar, events, statuses, nameservers, source, rdap]
+      properties:
+        domain:
+          type: string
+          description: The ASCII form of the registrable domain that was looked up.
+          example: example.com
+        unicodeName:
+          type: string
+          nullable: true
+          description: The Unicode name supplied by the registry, if present.
+        registrar:
+          type: string
+          nullable: true
+          description: The registrar's name or identifier, if present.
+          example: Example Registrar
+        events:
+          type: array
+          description: The events supplied by the registry. The array is empty when no data is available.
+          items:
+            type: object
+            required: [action, date]
+            properties:
+              action:
+                type: string
+                example: registration
+              date:
+                type: string
+                example: '2020-01-01T00:00:00Z'
+        statuses:
+          type: array
+          description: The domain statuses. The array is empty when no data is available.
+          items:
+            type: string
+            example: active
+        nameservers:
+          type: array
+          description: The hostnames of the name servers. The array is empty when no data is available.
+          items:
+            type: string
+            example: ns1.example.net
+        source:
+          type: string
+          description: The hostname of the RDAP service queried.
+          example: rdap.example.net
+        rdap:
+          type: object
+          additionalProperties: true
+          description: The complete RDAP document supplied by the registry. Fields and their structure vary by registry and extension.
+    LookupError:
+      title: Lookup error
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: A stable code for automated clients.
+              enum: [invalid_domain, not_found, unsupported_extension, rdap_unavailable]
+            message:
+              type: string
+              description: A descriptive message in English.

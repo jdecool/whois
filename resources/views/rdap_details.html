@@ -1,0 +1,83 @@
+{% set fields = {
+  "adr": "Postal address", "algorithm": "Algorithm", "description": "Description",
+  "delegationSigned": "Signed delegation", "digest": "Digest", "digestType": "Digest type",
+  "dsData": "DS records", "email": "Email address", "entities": "Related entities",
+  "eventAction": "Action", "eventActor": "Actor", "eventDate": "Date", "events": "Events",
+  "flags": "Flags", "fn": "Name", "handle": "Handle", "href": "URL", "hreflang": "Link language",
+  "identifier": "Public identifier", "ipAddresses": "IP addresses", "keyData": "DNSKEY records", "keyTag": "Key tag",
+  "lang": "Language", "ldhName": "ASCII name", "links": "Links", "maxSigLife": "Maximum signature lifetime (s)",
+  "media": "Media", "nameservers": "Name servers", "notices": "Registry notices", "objectClassName": "RDAP object class",
+  "org": "Organization", "port43": "WHOIS server", "protocol": "Protocol", "publicIds": "Public identifiers",
+  "publicKey": "Public key", "rdapConformance": "RDAP profiles and extensions", "redacted": "Redacted data",
+  "registrationSigned": "Signed registration", "rel": "Relation", "remarks": "Remarks", "roles": "Roles",
+  "secureDNS": "DNSSEC", "status": "Statuses", "tel": "Phone", "title": "Title", "type": "Type",
+  "unicodeName": "Unicode name", "url": "Website", "value": "Value", "variants": "Domain variants",
+  "variantNames": "Variant names", "vcardArray": "Contact details", "version": "Version"
+} %}
+{% macro render_value(value, depth=0, field="") %}
+  {%- if value is none -%}
+    <span class="rdap-empty">Not provided</span>
+  {%- elif value is boolean -%}
+    {{ "Yes" if value else "No" }}
+  {%- elif value is string -%}
+    {%- if value -%}<span class="rdap-text">{{ value }}</span>{%- else -%}<span class="rdap-empty">Empty</span>{%- endif -%}
+  {%- elif depth >= 8 or not value and (value is mapping or value is sequence) -%}
+    <code>{{ value | tojson }}</code>
+  {%- elif field == "vcardArray" and value is sequence and value[0] == "vcard" and value[1] is sequence -%}
+    <dl class="rdap-fields">
+      {% for property in value[1] %}
+      {% if property is sequence and property is not string and property | length >= 4 and property[0] is string %}
+      <div>
+        <dt>{{ fields[property[0]] | default(property[0]) }}</dt>
+        <dd>
+          {{ render_value(property[3], depth + 1) }}
+          {% if property[1] %}<code class="rdap-parameters">{{ property[1] | tojson }}</code>{% endif %}
+        </dd>
+      </div>
+      {% else %}
+      <div><dt>jCard property</dt><dd>{{ render_value(property, depth + 1) }}</dd></div>
+      {% endif %}
+      {% else %}
+      <div><dt>jCard</dt><dd class="rdap-empty">Empty</dd></div>
+      {% endfor %}
+    </dl>
+  {%- elif value is mapping -%}
+    <dl class="rdap-fields">
+      {% for key in value %}
+      <div><dt>{{ fields[key] | default(key) }}</dt><dd>{{ render_value(value[key], depth + 1, key) }}</dd></div>
+      {% endfor %}
+    </dl>
+  {%- elif value is sequence -%}
+    <ul class="rdap-values">
+      {% for item in value %}<li>{{ render_value(item, depth + 1) }}</li>{% endfor %}
+    </ul>
+  {%- else -%}
+    {{ value }}
+  {%- endif -%}
+{% endmacro %}
+
+{% set sections = ["entities", "nameservers", "secureDNS", "events", "variants", "publicIds", "redacted", "notices", "remarks", "links", "rdapConformance"] %}
+{% set other_fields = rdap | reject("in", sections + ["status"]) | list %}
+<section class="rdap-details" aria-labelledby="rdap-title">
+  <h3 id="rdap-title">RDAP details</h3>
+  {% if other_fields %}
+  <details>
+    <summary>Domain data and additional fields</summary>
+    <dl class="rdap-fields rdap-content">
+      {% for key in other_fields %}
+      <div><dt>{{ fields[key] | default(key) }}</dt><dd>{{ render_value(rdap[key], 0, key) }}</dd></div>
+      {% endfor %}
+    </dl>
+  </details>
+  {% endif %}
+  {% for key in sections if key in rdap %}
+  <details>
+    <summary>{{ fields[key] }}</summary>
+    <div class="rdap-content">{{ render_value(rdap[key], 0, key) }}</div>
+  </details>
+  {% endfor %}
+  <details>
+    <summary>Full JSON document</summary>
+    <pre class="rdap-json rdap-content" tabindex="0" aria-label="RDAP JSON document"><code>{{ rdap | tojson(indent=2) }}</code></pre>
+  </details>
+</section>

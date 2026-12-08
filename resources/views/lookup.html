@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% if domain %}{{ domain }} · {% endif %}WHOIS</title>
+  <link rel="stylesheet" href="/vendor/whois/style.css">
+</head>
+<body>
+  <header class="masthead">
+    <a class="wordmark" href="/">WHOIS</a>
+    <nav aria-label="Main"><a href="/api/docs">API documentation</a></nav>
+  </header>
+  <main>
+    <section class="search" aria-labelledby="title">
+      <h1 id="title">Domain lookup</h1>
+      <p>Look up public domain registration information.</p>
+      <form method="get" action="/lookup" role="search">
+        <label class="sr-only" for="domain">Domain name or URL</label>
+        <input id="domain" name="domain" type="text" value="{{ input }}" placeholder="example.com" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="2048" required{% if error %} aria-describedby="lookup-error"{% if not domain %} aria-invalid="true"{% endif %}{% endif %}>
+        <button type="submit">Search</button>
+      </form>
+    </section>
+    {% if error %}
+    <section class="sheet error" aria-labelledby="error-title">
+      <h2 id="error-title">{{ domain or "Invalid input" }}</h2>
+      <p id="lookup-error">{{ error }}</p>
+    </section>
+    {% endif %}
+    {% if registration %}
+    {% set rdap = registration.rdap %}
+    {% set labels = {"registration": "Registration", "expiration": "Expiration", "last changed": "Last changed", "last update of RDAP database": "Last RDAP database update", "transfer": "Transfer", "reregistration": "Reregistration", "deletion": "Deletion", "reinstantiation": "Reinstatement"} %}
+    <article class="sheet" aria-labelledby="result-title">
+      <header class="result-heading">
+        <h2 id="result-title">{{ registration.unicode_name or domain }}</h2>
+        {% if registration.unicode_name and registration.unicode_name != domain %}<p class="ascii">{{ domain }}</p>{% endif %}
+        <p class="source">RDAP source · {{ registration.source }}</p>
+      </header>
+      {% if rdap.handle or registration.registrar or registration.dates or registration.statuses or registration.nameservers %}
+      <dl class="result-fields">
+        {% if rdap.handle %}
+        <div><dt>Domain handle</dt><dd><code>{{ rdap.handle }}</code></dd></div>
+        {% endif %}
+        {% if registration.registrar %}
+        <div><dt>Registrar</dt><dd>{{ registration.registrar }}</dd></div>
+        {% endif %}
+        {% for event in registration.dates %}
+        <div><dt>{{ labels[event.eventAction] | default(event.eventAction) }}</dt><dd><time datetime="{{ event.eventDate }}">{{ event.eventDate }}</time></dd></div>
+        {% endfor %}
+        {% if registration.statuses %}
+        <div><dt>Domain statuses</dt><dd><ul class="statuses">{% for status in registration.statuses %}<li>{{ status }}</li>{% endfor %}</ul></dd></div>
+        {% endif %}
+        {% if registration.nameservers %}
+        <div><dt>Name servers</dt><dd><ul class="nameservers">{% for server in registration.nameservers %}<li><code>{{ server }}</code></li>{% endfor %}</ul></dd></div>
+        {% endif %}
+      </dl>
+      {% endif %}
+      {% include "whois::rdap_details" %}
+    </article>
+    {% endif %}
+  </main>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "resources/views/lookup.html"
+        ],
+        "createdAt": "2026-12-05T13:41:14.761Z",
+        "reason": "Verified by Codex in Chrome. H1/H2/H3 headings measure 37.6/23.2/18 px on mobile and 64/32/18 px on desktop. The ratio between the first two levels exceeds 1.25 in both layouts."
+      }
+    ]
+  }
+}
