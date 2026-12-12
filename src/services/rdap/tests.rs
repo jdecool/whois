@@ -166,13 +166,6 @@ fn uses_the_handle_when_the_registrar_has_no_formatted_name() {
     }
 }
 
-/// An application, for the client's cache, HTTP client and fake.
-fn app() -> laravel::Application {
-    crate::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .create()
-}
-
 /// A registry on local HTTPS and HTTP ports. The HTTP client fake answers before the transport,
 /// so only a real server can show which redirects the transport follows.
 struct Registry {
@@ -332,7 +325,7 @@ fn respond(path: &str, request: &Request<Incoming>, urls: &Urls) -> Response<Str
     }
 }
 
-#[laravel::test(app = app)]
+#[laravel::test(app = crate::testing::create)]
 async fn follows_same_origin_redirects_up_to_three_times() {
     let registry = Registry::start().await;
     let _fake = registry.fake();
@@ -356,7 +349,7 @@ async fn follows_same_origin_redirects_up_to_three_times() {
     );
 }
 
-#[laravel::test(app = app)]
+#[laravel::test(app = crate::testing::create)]
 async fn refuses_redirects_to_another_origin_or_to_http() {
     let registry = Registry::start().await;
     let _fake = registry.fake();
@@ -379,7 +372,7 @@ async fn refuses_redirects_to_another_origin_or_to_http() {
     );
 }
 
-#[laravel::test(app = app)]
+#[laravel::test(app = crate::testing::create)]
 async fn concurrent_lookups_on_a_cold_cache_load_the_directory_once() {
     let registry = Registry::start().await;
     // No fake: it would answer at once, where the server's answer lets the lookups overlap.

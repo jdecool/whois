@@ -1,93 +1,42 @@
 mod registry;
 
-use std::ops::Deref;
+use std::path::PathBuf;
 
-use laravel::Application;
+use app::services::recent_lookups;
 use laravel::db::{self, col};
-use laravel::foundation::ApplicationBuilder;
-use laravel::http::client::{self, HttpFake};
-use laravel::testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse};
-use laravel::time::{Timestamp, ToSpan};
-use serde_json::{Value, json};
+use laravel::http::client;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
+use serde_json::Value;
 
 use registry::{BOOTSTRAP, REGISTRY};
 
 const API: &str = "/api/v1/rdap";
 
-struct TestApp {
-    app: Application,
-    registry: HttpFake,
+async fn submit(app: &Application, domain: &str, private: bool) -> TestResponse {
+    let mut form = vec![("domain", domain)];
+    if private {
+        form.push(("private", "on"));
+    }
+    app.post("/lookup").form(form).await
 }
 
-impl Deref for TestApp {
-    type Target = Application;
-
-    fn deref(&self) -> &Application {
-        &self.app
-    }
-}
-
-impl TestApp {
-    /// An application, built by `builder`, whose outgoing requests reach the fake registry.
-    async fn new(builder: ApplicationBuilder) -> Self {
-        let app = builder.create();
-        let registry = app.scope(async || registry::fake()).await;
-        Self { app, registry }
-    }
-
-    fn requested(&self) -> Vec<String> {
-        registry::requested(&self.registry)
-    }
-
-    async fn submit(&self, domain: &str, private: bool) -> TestResponse {
-        let mut form = vec![("domain", domain)];
-        if private {
-            form.push(("private", "on"));
-        }
-        self.post("/lookup").form(form).await
-    }
-
-    async fn recent(&self) -> Vec<String> {
-        self.scope(async || {
-            crate::services::recent_lookups::latest()
-                .await
-                .into_iter()
-                .map(|lookup| lookup.domain)
-                .collect()
-        })
+async fn recent() -> Vec<String> {
+    recent_lookups::latest()
         .await
-    }
+        .into_iter()
+        .map(|lookup| lookup.domain)
+        .collect()
+}
 
-    async fn snapshots(&self) -> Vec<(String, Value)> {
-        self.scope(async || {
-            db::table("registration_snapshots")
-                .select(["domain", "fields"])
-                .order_by("id")
-                .get()
-                .await
-                .unwrap()
-        })
+async fn snapshots() -> Vec<(String, Value)> {
+    db::table("registration_snapshots")
+        .select(["domain", "fields"])
+        .order_by("id")
+        .get()
         .await
-    }
-}
-
-/// A test application whose database is the SQLite file at `path`.
-fn configure(path: &std::path::Path) -> ApplicationBuilder {
-    with_database_url(&format!("sqlite://{}?mode=rwc", path.display()))
-}
-
-fn with_database_url(url: &str) -> ApplicationBuilder {
-    crate::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("APP_URL", "http://127.0.0.1:8000")
-        .with_env("DATABASE_URL", url)
-}
-
-/// An application whose migrated database rolls back what the test wrote.
-async fn app() -> TestApp {
-    // In memory, each test migrates a database of its own: numbered file copies are shared between
-    // tests, and a test could reuse one before the previous test's rollback released it.
-    TestApp::new(with_database_url("sqlite::memory:").refresh_database()).await
+        .unwrap()
 }
 
 fn assert_api_error(response: &TestResponse, status: u16, code: &str, message: &str) {
@@ -97,9 +46,9 @@ fn assert_api_error(response: &TestResponse, status: u16, code: &str, message: &
         .assert_exact_json(json!({ "error": { "code": code, "message": message } }));
 }
 
-#[tokio::test]
-async fn api_returns_the_normalized_record_and_preserves_the_registry_document() {
-    let app = app().await;
+#[laravel::test]
+async fn api_returns_the_normalized_record_and_preserves_the_registry_document(app: Application) {
+    let registry = registry::fake();
     app.get(format!(
         "{API}?domain=%20https%3A%2F%2Fwww.example.com%2Fpath%20"
     ))
@@ -117,7 +66,7 @@ async fn api_returns_the_normalized_record_and_preserves_the_registry_document()
         "rdap": registry::record()
     }));
     assert_eq!(
-        app.requested(),
+        registry::requested(&registry),
         [
             BOOTSTRAP.to_owned(),
             format!("{REGISTRY}/primary/domain/example.com"),
@@ -125,14 +74,14 @@ async fn api_returns_the_normalized_record_and_preserves_the_registry_document()
         ]
     );
     let user_agent = concat!("whois-rdap/", env!("CARGO_PKG_VERSION"));
-    app.registry
+    registry
         .assert_sent_count(3)
         .assert_not_sent(|request| !request.has_header("user-agent", user_agent));
 }
 
-#[tokio::test]
-async fn api_uses_an_unlisted_rdap_service_only_when_the_directory_has_none() {
-    let app = app().await;
+#[laravel::test]
+async fn api_uses_an_unlisted_rdap_service_only_when_the_directory_has_none(app: Application) {
+    let registry = registry::fake();
     app.get(format!("{API}?domain=www.example.li"))
         .await
         .assert_ok()
@@ -142,7 +91,7 @@ async fn api_uses_an_unlisted_rdap_service_only_when_the_directory_has_none() {
         .await
         .assert_ok();
     assert_eq!(
-        app.requested(),
+        registry::requested(&registry),
         [
             BOOTSTRAP.to_owned(),
             "https://rdap.nic.li/domain/example.li".to_owned(),
@@ -151,9 +100,9 @@ async fn api_uses_an_unlisted_rdap_service_only_when_the_directory_has_none() {
     );
 }
 
-#[tokio::test]
-async fn api_rejects_invalid_input_without_contacting_the_registry() {
-    let app = app().await;
+#[laravel::test]
+async fn api_rejects_invalid_input_without_contacting_the_registry(app: Application) {
+    let registry = registry::fake();
     let longest = format!("?domain={}", "a".repeat(2048));
     let too_long = format!("?domain={}", "a".repeat(2049));
     for (query, message) in [
@@ -180,12 +129,12 @@ async fn api_rejects_invalid_input_without_contacting_the_registry() {
             message,
         );
     }
-    assert!(app.requested().is_empty());
+    assert!(registry::requested(&registry).is_empty());
 }
 
-#[tokio::test]
-async fn api_translates_registry_failures_to_stable_errors() {
-    let app = app().await;
+#[laravel::test]
+async fn api_translates_registry_failures_to_stable_errors(app: Application) {
+    let registry = registry::fake();
     for domain in ["example.org", "example.fr"] {
         assert_api_error(
             &app.get(format!("{API}?domain={domain}")).await,
@@ -218,12 +167,12 @@ async fn api_translates_registry_failures_to_stable_errors() {
     ] {
         requested.push(format!("{REGISTRY}/{path}"));
     }
-    assert_eq!(app.requested(), requested);
+    assert_eq!(registry::requested(&registry), requested);
 }
 
-#[tokio::test]
-async fn api_accepts_a_registry_answer_at_the_size_limit() {
-    let app = app().await;
+#[laravel::test]
+async fn api_accepts_a_registry_answer_at_the_size_limit(app: Application) {
+    let registry = registry::fake();
     let response = app.get(format!("{API}?domain=exact-limit.com")).await;
     response.assert_ok();
     let json = response.json();
@@ -235,7 +184,7 @@ async fn api_accepts_a_registry_answer_at_the_size_limit() {
         assert_eq!(json[key], json!([]));
     }
     assert_eq!(
-        app.requested(),
+        registry::requested(&registry),
         [
             BOOTSTRAP.to_owned(),
             format!("{REGISTRY}/primary/domain/exact-limit.com"),
@@ -243,9 +192,9 @@ async fn api_accepts_a_registry_answer_at_the_size_limit() {
     );
 }
 
-#[tokio::test]
-async fn web_and_api_share_the_directory_and_refresh_it_after_expiry() {
-    let app = app().await;
+#[laravel::test]
+async fn web_and_api_share_the_directory_and_refresh_it_after_expiry(app: Application) {
+    let registry = registry::fake();
     app.get("/lookup/example.net")
         .await
         .assert_ok()
@@ -257,7 +206,7 @@ async fn web_and_api_share_the_directory_and_refresh_it_after_expiry() {
         .assert_ok();
     let example = format!("{REGISTRY}/primary/domain/example.net");
     assert_eq!(
-        app.requested(),
+        registry::requested(&registry),
         [BOOTSTRAP.to_owned(), example.clone(), example.clone()]
     );
     // The directory stays cached for 24 hours.
@@ -268,7 +217,7 @@ async fn web_and_api_share_the_directory_and_refresh_it_after_expiry() {
             .assert_ok();
     }
     assert_eq!(
-        app.requested(),
+        registry::requested(&registry),
         [
             BOOTSTRAP.to_owned(),
             example.clone(),
@@ -280,9 +229,9 @@ async fn web_and_api_share_the_directory_and_refresh_it_after_expiry() {
     );
 }
 
-#[tokio::test]
-async fn web_routes_validate_redirect_and_serve_embedded_assets() {
-    let app = app().await;
+#[laravel::test]
+async fn web_routes_validate_redirect_and_serve_embedded_assets(app: Application) {
+    let registry = registry::fake();
     app.get("/")
         .await
         .assert_ok()
@@ -320,16 +269,18 @@ async fn web_routes_validate_redirect_and_serve_embedded_assets() {
         .assert_ok()
         .assert_header_contains("content-type", "application/yaml")
         .assert_see("/api/v1/rdap:");
-    assert!(app.requested().is_empty());
+    assert!(registry::requested(&registry).is_empty());
     app.get("/lookup/missing.com")
         .await
         .assert_status(404)
         .assert_see("The RDAP service found no record for this domain.");
 }
 
-#[tokio::test]
-async fn successful_web_and_api_lookups_record_a_snapshot_only_when_the_registration_changes() {
-    let app = app().await;
+#[laravel::test]
+async fn successful_web_and_api_lookups_record_a_snapshot_only_when_the_registration_changes(
+    app: Application,
+) {
+    let _registry = registry::fake();
     // SQLite keeps timestamps to the microsecond, and some clocks tick in nanoseconds.
     app.freeze_second();
     app.get("/lookup/example.net").await.assert_ok();
@@ -357,55 +308,53 @@ async fn successful_web_and_api_lookups_record_a_snapshot_only_when_the_registra
         "events": [{"eventAction": "registration", "eventDate": "2020-01-01T00:00:00Z"}]
     });
     assert_eq!(
-        app.snapshots().await,
+        snapshots().await,
         [
             ("example.net".to_owned(), fields.clone()),
             ("example.li".to_owned(), fields),
         ]
     );
-    let (rdap, captured_at): (Value, Timestamp) = app
-        .scope(async || {
-            db::table("registration_snapshots")
-                .select(["rdap", "captured_at"])
-                .filter(col("domain").eq("example.net"))
-                .first()
-                .await
-                .unwrap()
-                .unwrap()
-        })
-        .await;
+    let (rdap, captured_at): (Value, Timestamp) = db::table("registration_snapshots")
+        .select(["rdap", "captured_at"])
+        .filter(col("domain").eq("example.net"))
+        .first()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(rdap, registry::record());
-    assert_eq!(
-        captured_at,
-        app.scope(async || laravel::now().timestamp()).await
-    );
+    assert_eq!(captured_at, laravel::now().timestamp());
 }
 
-#[tokio::test]
-async fn a_changed_registration_adds_a_snapshot_and_migrating_again_keeps_it() {
-    let app = app().await;
+#[laravel::test]
+async fn a_changed_registration_adds_a_snapshot_and_migrating_again_keeps_it(app: Application) {
+    let _registry = registry::fake();
     app.get("/lookup/example.net").await.assert_ok();
     let mut changed = registry::record();
     changed["status"] = json!(["client hold", "active"]);
-    let _changed = app
-        .scope(async || client::fake().with("*/domain/example.net", changed))
-        .await;
+    let _changed = client::fake().with("*/domain/example.net", changed);
     app.get("/lookup/example.net").await.assert_ok();
     app.get(format!("{API}?domain=example.net"))
         .await
         .assert_ok();
     app.command("migrate --force").await.assert_successful();
-    let snapshots = app.snapshots().await;
+    let snapshots = snapshots().await;
     assert_eq!(snapshots.len(), 2);
     assert_eq!(snapshots[1].1["statuses"], json!(["active", "client hold"]));
 }
 
-#[tokio::test]
-async fn lookups_still_succeed_when_the_database_is_unusable() {
-    let directory =
-        std::env::temp_dir().join(format!("whois-rdap-test-dir-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let app = TestApp::new(configure(&directory)).await;
+fn database_directory() -> PathBuf {
+    std::env::temp_dir().join(format!("whois-rdap-test-dir-{}", std::process::id()))
+}
+
+/// An application whose database path is a directory, so SQLite can't open it.
+fn unusable_database() -> Application {
+    std::fs::create_dir_all(database_directory()).unwrap();
+    app::testing::with_database(&database_directory()).create()
+}
+
+#[laravel::test(app = unusable_database)]
+async fn lookups_still_succeed_when_the_database_is_unusable(app: Application) {
+    let _registry = registry::fake();
     app.get("/lookup/example.net")
         .await
         .assert_ok()
@@ -423,25 +372,25 @@ async fn lookups_still_succeed_when_the_database_is_unusable() {
         .await
         .assert_ok()
         .assert_dont_see("Recent lookups");
-    let _ = std::fs::remove_dir(&directory);
+    let _ = std::fs::remove_dir(database_directory());
 }
 
-#[tokio::test]
-async fn public_form_lookups_are_listed_newest_first_and_others_count_nowhere() {
-    let app = app().await;
+#[laravel::test]
+async fn public_form_lookups_are_listed_newest_first_and_others_count_nowhere(app: Application) {
+    let _registry = registry::fake();
     app.freeze_time();
     app.get("/")
         .await
         .assert_ok()
         .assert_dont_see("Recent lookups");
 
-    app.submit("https://www.example.net/page", false)
+    submit(&app, "https://www.example.net/page", false)
         .await
         .assert_status(303)
         .assert_redirect_to("/lookup/example.net")
         .assert_session_has("lookup", json!({"domain": "example.net", "private": false}));
     assert!(
-        app.recent().await.is_empty(),
+        recent().await.is_empty(),
         "the redirect alone counts nowhere"
     );
     let result = app
@@ -459,7 +408,7 @@ async fn public_form_lookups_are_listed_newest_first_and_others_count_nowhere() 
         .follow_redirects()
         .await
         .assert_ok();
-    assert_eq!(app.recent().await, ["example.li", "example.net"]);
+    assert_eq!(recent().await, ["example.li", "example.net"]);
     app.travel(1.second());
 
     // Refreshes, shared links, the GET shortcut, the API and failed lookups count nowhere.
@@ -479,14 +428,14 @@ async fn public_form_lookups_are_listed_newest_first_and_others_count_nowhere() 
         .follow_redirects()
         .await
         .assert_status(404);
-    assert_eq!(app.recent().await, ["example.li", "example.net"]);
+    assert_eq!(recent().await, ["example.li", "example.net"]);
 
     app.travel(1.second());
     app.post("/lookup")
         .form([("domain", "example.net")])
         .follow_redirects()
         .await;
-    assert_eq!(app.recent().await, ["example.net", "example.li"]);
+    assert_eq!(recent().await, ["example.net", "example.li"]);
     let home = app.get("/").await;
     home.assert_ok()
         .assert_see("Recent lookups")
@@ -502,10 +451,10 @@ async fn public_form_lookups_are_listed_newest_first_and_others_count_nowhere() 
     assert!(html.contains(&format!(">{time}</time>")));
 }
 
-#[tokio::test]
-async fn private_form_lookups_stay_out_of_the_list_and_tick_the_box_once() {
-    let app = app().await;
-    app.submit("example.net", true)
+#[laravel::test]
+async fn private_form_lookups_stay_out_of_the_list_and_tick_the_box_once(app: Application) {
+    let _registry = registry::fake();
+    submit(&app, "example.net", true)
         .await
         .assert_redirect_to("/lookup/example.net")
         .assert_session_has("lookup", json!({"domain": "example.net", "private": true}));
@@ -522,19 +471,19 @@ async fn private_form_lookups_stay_out_of_the_list_and_tick_the_box_once() {
         .await
         .assert_ok()
         .assert_see_html(r#"<input name="private" type="checkbox">"#);
-    assert!(app.recent().await.is_empty());
+    assert!(recent().await.is_empty());
     assert_eq!(
-        app.snapshots().await.len(),
+        snapshots().await.len(),
         1,
         "private lookups still feed the history"
     );
     app.get("/").await.assert_dont_see("example.net");
 }
 
-#[tokio::test]
-async fn a_lookup_submitted_in_another_tab_never_makes_a_private_one_public() {
-    let app = app().await;
-    let private = app.submit("example.li", true).await;
+#[laravel::test]
+async fn a_lookup_submitted_in_another_tab_never_makes_a_private_one_public(app: Application) {
+    let _registry = registry::fake();
+    let private = submit(&app, "example.li", true).await;
     let public = app
         .post("/lookup")
         .with_cookies_from(&private)
@@ -545,12 +494,14 @@ async fn a_lookup_submitted_in_another_tab_never_makes_a_private_one_public() {
         .with_cookies_from(&public)
         .await
         .assert_ok();
-    assert!(app.recent().await.is_empty());
+    assert!(recent().await.is_empty());
 }
 
-#[tokio::test]
-async fn invalid_submissions_go_back_to_the_form_with_the_input_and_the_privacy_choice() {
-    let app = app().await;
+#[laravel::test]
+async fn invalid_submissions_go_back_to_the_form_with_the_input_and_the_privacy_choice(
+    app: Application,
+) {
+    let registry = registry::fake();
     for (input, message) in [
         ("", "Enter a domain name or URL."),
         ("localhost", "Enter a valid domain name or URL"),
@@ -585,13 +536,13 @@ async fn invalid_submissions_go_back_to_the_form_with_the_input_and_the_privacy_
                 .assert_see_html(checkbox);
         }
     }
-    assert!(app.requested().is_empty());
-    assert!(app.recent().await.is_empty());
+    assert!(registry::requested(&registry).is_empty());
+    assert!(recent().await.is_empty());
 }
 
-#[tokio::test]
-async fn submissions_failing_the_csrf_check_open_the_result_without_counting() {
-    let app = app().await;
+#[laravel::test]
+async fn submissions_failing_the_csrf_check_open_the_result_without_counting(app: Application) {
+    let _registry = registry::fake();
     let home = app.get("/").header("sec-fetch-site", "none").await;
     let html = home.text();
     let token = html
@@ -620,7 +571,7 @@ async fn submissions_failing_the_csrf_check_open_the_result_without_counting() {
         .form([("domain", "localhost")])
         .await
         .assert_status(403);
-    assert!(app.recent().await.is_empty());
+    assert!(recent().await.is_empty());
 
     app.post("/lookup")
         .header("sec-fetch-site", "cross-site")
@@ -631,15 +582,14 @@ async fn submissions_failing_the_csrf_check_open_the_result_without_counting() {
         .assert_session_has("lookup", json!({"domain": "example.net", "private": false}));
 }
 
-#[tokio::test]
-async fn the_list_keeps_the_ten_latest_domains_once_each() {
-    let app = app().await;
+#[laravel::test]
+async fn the_list_keeps_the_ten_latest_domains_once_each(app: Application) {
+    let _registry = registry::fake();
     app.get("/up").await.assert_ok();
     let record = async |domain: String| {
         // A millisecond apart, so the order relies on sub-second precision.
         app.travel(1.millisecond());
-        app.scope(async || crate::services::recent_lookups::record(&domain).await)
-            .await;
+        recent_lookups::record(&domain).await;
     };
     for index in 0..12 {
         record(format!("domain-{index}.com")).await;
@@ -649,5 +599,5 @@ async fn the_list_keeps_the_ten_latest_domains_once_each() {
         .into_iter()
         .map(|index| format!("domain-{index}.com"))
         .collect();
-    assert_eq!(app.recent().await, expected);
+    assert_eq!(recent().await, expected);
 }

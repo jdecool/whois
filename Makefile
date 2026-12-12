@@ -49,7 +49,7 @@ compile-linux: ## Build for Linux x86_64 using Docker
 help: ## Show this help
 	@awk 'BEGIN { print "Usage: make <target>\n" } /^[[:alnum:]_-]+:.*## / { split($$0, target, ":"); sub(/^.*## /, ""); printf "  %-15s %s\n", target[1], $$0 }' Makefile
 
-COVERAGE_EXCLUDE := (^|/)(functional_tests(/|\.rs$$)|tests\.rs$$)
+COVERAGE_EXCLUDE := (^|/)(tests/|tests\.rs$$)
 
 .PHONY: qa fmt-check lint test audit coverage mutations
 qa: fmt-check lint test audit ## Run the blocking QA checks

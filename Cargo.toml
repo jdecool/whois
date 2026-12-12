@@ -14,7 +14,6 @@ psl = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 url = { version = "2", features = ["serde"] }
 
 # The framework has no TLS server for testing the RDAP client's transport against.
