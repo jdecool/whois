@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 
+# Laravel discovers config sections and services in the library named `app`.
+[lib]
+name = "app"
+
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
 psl = "2"

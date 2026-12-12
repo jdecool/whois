@@ -9,7 +9,7 @@ use laravel::testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse};
 use laravel::time::{Timestamp, ToSpan};
 use serde_json::{Value, json};
 
-use crate::{app::services::rdap::RdapClient, application};
+use crate::services::rdap::RdapClient;
 use registry::Registry;
 
 const API: &str = "/api/v1/rdap";
@@ -37,7 +37,7 @@ impl TestApp {
 
     async fn recent(&self) -> Vec<String> {
         self.scope(async || {
-            crate::app::services::recent_lookups::latest()
+            crate::services::recent_lookups::latest()
                 .await
                 .into_iter()
                 .map(|lookup| lookup.domain)
@@ -65,7 +65,7 @@ fn configure(path: &std::path::Path) -> ApplicationBuilder {
 }
 
 fn with_database_url(url: &str) -> ApplicationBuilder {
-    Application::configure()
+    crate::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("APP_URL", "http://127.0.0.1:8000")
         .with_env("DATABASE_URL", url)
@@ -75,10 +75,11 @@ fn with_database_url(url: &str) -> ApplicationBuilder {
 fn app(registry: &Registry) -> TestApp {
     // In memory, each test migrates a database of its own: numbered file copies are shared between
     // tests, and a test could reuse one before the previous test's rollback released it.
-    let builder = with_database_url("sqlite::memory:").refresh_database();
-    TestApp {
-        app: application(builder, registry.client()).create(),
-    }
+    let app = with_database_url("sqlite::memory:")
+        .refresh_database()
+        .create();
+    app.swap(registry.client());
+    TestApp { app }
 }
 
 fn assert_api_error(response: &TestResponse, status: u16, code: &str, message: &str) {
@@ -421,8 +422,8 @@ async fn a_changed_registration_adds_a_snapshot_and_migrating_again_keeps_it() {
         .unwrap();
     changed.statuses.push("client hold".to_owned());
     app.scope(async || {
-        crate::app::services::registration_history::record("example.net", &changed).await;
-        crate::app::services::registration_history::record("example.net", &changed).await;
+        crate::services::registration_history::record("example.net", &changed).await;
+        crate::services::registration_history::record("example.net", &changed).await;
     })
     .await;
     app.command("migrate --force").await.assert_successful();
@@ -437,7 +438,8 @@ async fn lookups_still_succeed_when_the_database_is_unusable() {
     let directory =
         std::env::temp_dir().join(format!("whois-rdap-test-dir-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let app = application(configure(&directory), registry.client()).create();
+    let app = configure(&directory).create();
+    app.swap(registry.client());
     app.get("/lookup/example.net")
         .await
         .assert_ok()
@@ -676,7 +678,7 @@ async fn the_list_keeps_the_ten_latest_domains_once_each() {
     let record = async |domain: String| {
         // A millisecond apart, so the order relies on sub-second precision.
         app.travel(1.millisecond());
-        app.scope(async || crate::app::services::recent_lookups::record(&domain).await)
+        app.scope(async || crate::services::recent_lookups::record(&domain).await)
             .await;
     };
     for index in 0..12 {

@@ -1,6 +1,6 @@
 use laravel::routing::Router;
 
-use crate::app::http::controllers::{api_docs, rdap};
+use crate::http::handlers::{api_docs, rdap};
 
 pub(crate) fn register(routes: &mut Router) {
     routes.get("/v1/rdap", rdap::show);

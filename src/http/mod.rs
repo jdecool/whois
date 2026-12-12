@@ -1,3 +1,3 @@
-pub(crate) mod controllers;
+pub(crate) mod handlers;
 mod requests;
 mod resources;

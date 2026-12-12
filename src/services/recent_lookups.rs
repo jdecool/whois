@@ -1,6 +1,6 @@
 use laravel::model::row;
 
-use crate::app::models::PublicLookup;
+use crate::models::PublicLookup;
 
 const LIMIT: u64 = 10;
 
