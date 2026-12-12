@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use hyper::body::Incoming;
@@ -15,12 +16,6 @@ use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, rustls};
 
 use super::*;
-
-impl RdapClient {
-    pub(crate) async fn expire_directory_for_testing(&self) {
-        self.directory.lock().await.as_mut().unwrap().loaded_at -= DIRECTORY_TTL;
-    }
-}
 
 #[test]
 fn normalizes_to_the_registry_domain() {
@@ -171,7 +166,7 @@ fn uses_the_handle_when_the_registrar_has_no_formatted_name() {
     }
 }
 
-/// An application, for the client's HTTP client and its fake.
+/// An application, for the client's cache, HTTP client and fake.
 fn app() -> laravel::Application {
     crate::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -182,6 +177,7 @@ fn app() -> laravel::Application {
 /// so only a real server can show which redirects the transport follows.
 struct Registry {
     urls: Urls,
+    address: SocketAddr,
     certificate: reqwest::Certificate,
     servers: [JoinHandle<()>; 2],
 }
@@ -196,8 +192,12 @@ struct Urls {
 
 impl Registry {
     async fn start() -> Self {
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
-            .unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".into(),
+            "localhost".into(),
+            "data.iana.org".into(),
+        ])
+        .unwrap();
         let tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -208,8 +208,9 @@ impl Registry {
             .unwrap();
         let https = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = https.local_addr().unwrap();
         let urls = Urls {
-            https: format!("https://{}", https.local_addr().unwrap()),
+            https: format!("https://{address}"),
             http: format!("http://{}", http.local_addr().unwrap()),
             paths: Arc::default(),
         };
@@ -220,6 +221,7 @@ impl Registry {
                 serve(http, None, urls.clone()),
             ],
             urls,
+            address,
             certificate: reqwest::Certificate::from_der(cert.cert.der()).unwrap(),
         }
     }
@@ -237,17 +239,19 @@ impl Registry {
             .prevent_stray_requests()
     }
 
-    /// The production client, trusting this registry's certificate.
+    /// The production client, trusting this registry's certificate, and sending to it the
+    /// requests for the IANA directory that no fake answers.
     fn client(&self) -> RdapClient {
-        let certificate = self.certificate.clone();
-        let client = RdapClient::new();
+        let (address, certificate) = (self.address, self.certificate.clone());
         RdapClient {
-            http: client.http.configure_transport(move |transport| {
-                transport
-                    .no_proxy()
-                    .add_root_certificate(certificate.clone())
-            }),
-            ..client
+            http: RdapClient::new()
+                .http
+                .configure_transport(move |transport| {
+                    transport
+                        .no_proxy()
+                        .resolve("data.iana.org", address)
+                        .add_root_certificate(certificate.clone())
+                }),
         }
     }
 
@@ -304,6 +308,9 @@ fn respond(path: &str, request: &Request<Incoming>, urls: &Urls) -> Response<Str
     };
     let record = "/backup/domain/example.com";
     match path {
+        "/rdap/dns.json" => Response::new(
+            json!({"services": [[["com"], [format!("{}/backup/", urls.https)]]]}).to_string(),
+        ),
         "/primary/domain/redirect.com" | "/redirect/three" => redirect(record),
         "/primary/domain/redirect-limit.com" => redirect("/redirect/one"),
         "/redirect/one" => redirect("/redirect/two"),
@@ -370,4 +377,20 @@ async fn refuses_redirects_to_another_origin_or_to_http() {
             "/backup/domain/insecure.com",
         ]
     );
+}
+
+#[laravel::test(app = app)]
+async fn concurrent_lookups_on_a_cold_cache_load_the_directory_once() {
+    let registry = Registry::start().await;
+    // No fake: it would answer at once, where the server's answer lets the lookups overlap.
+    let client = registry.client();
+    let lookups = task::join!(
+        client.lookup("example.com"),
+        client.lookup("example.com"),
+        client.lookup("example.com"),
+    );
+    assert!(lookups.0.is_ok() && lookups.1.is_ok() && lookups.2.is_ok());
+    let paths = registry.paths();
+    let loads = paths.iter().filter(|path| *path == "/rdap/dns.json");
+    assert_eq!(loads.count(), 1, "{paths:?}");
 }

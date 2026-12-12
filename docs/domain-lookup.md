@@ -2,7 +2,9 @@
 
 The form accepts domain names and HTTP(S) URLs.
 The application uses the Public Suffix List to reduce inputs like `https://www.example.co.uk/page` to `example.co.uk`.
-The service caches the IANA RDAP directory in memory for 24 hours after loading it.
+The service keeps the IANA RDAP directory for 24 hours after loading it, in the framework's cache, whose default `memory` store lives in the server process.
+Lookups that find no directory in the cache wait for a single load, under the cache's lock.
+While the cache store fails, such as a Redis or database store that cannot be reached, every lookup is unavailable.
 When the directory has no HTTPS RDAP service for an extension, the service falls back to a built-in list of registry RDAP services missing from the directory, currently `.ch` and `.li`.
 It fetches RDAP records on demand.
 
