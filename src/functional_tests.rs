@@ -260,17 +260,18 @@ async fn web_and_api_share_the_directory_and_refresh_it_after_expiry() {
         app.requested(),
         [BOOTSTRAP.to_owned(), example.clone(), example.clone()]
     );
-    app.resolve::<crate::services::rdap::RdapClient>()
-        .await
-        .expire_directory_for_testing()
-        .await;
-    app.get(format!("{API}?domain=example.net"))
-        .await
-        .assert_ok();
+    // The directory stays cached for 24 hours.
+    for elapsed in [1_439.minutes(), 1.minute()] {
+        app.travel(elapsed);
+        app.get(format!("{API}?domain=example.net"))
+            .await
+            .assert_ok();
+    }
     assert_eq!(
         app.requested(),
         [
             BOOTSTRAP.to_owned(),
+            example.clone(),
             example.clone(),
             example.clone(),
             BOOTSTRAP.to_owned(),

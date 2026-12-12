@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
+use laravel::cache;
 use laravel::container::singleton;
 use laravel::errors::Status;
 use laravel::http::StatusCode;
@@ -10,11 +10,10 @@ use laravel::task;
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::Mutex;
 use url::{Host, Url};
 
 const BOOTSTRAP: &str = "https://data.iana.org/rdap/dns.json";
-const DIRECTORY_TTL: Duration = Duration::from_secs(86_400);
+const DIRECTORY_KEY: &str = "rdap-directory";
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 // SWITCH runs RDAP for .ch and .li without registering it in the IANA directory.
 const UNLISTED_SERVICES: &[(&str, &str)] = &[
@@ -113,14 +112,8 @@ struct Bootstrap {
     services: Vec<(Vec<String>, Vec<Url>)>,
 }
 
-struct Directory {
-    endpoints: HashMap<String, Vec<Url>>,
-    loaded_at: Instant,
-}
-
 pub struct RdapClient {
     http: Client,
-    directory: Mutex<Option<Directory>>,
 }
 
 #[singleton]
@@ -150,46 +143,58 @@ impl RdapClient {
                         }
                     }))
             });
-        Self {
-            http,
-            directory: Mutex::new(None),
-        }
+        Self { http }
     }
 
     async fn endpoints(&self, extension: &str) -> Result<Vec<Url>, LookupError> {
-        let mut cache = self.directory.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|directory| directory.loaded_at.elapsed() >= DIRECTORY_TTL)
-        {
-            let bootstrap: Bootstrap = match fetch(self.http.get(BOOTSTRAP)).await {
-                Some((status, body)) if status.is_success() => {
-                    serde_json::from_slice(&body).map_err(|_| LookupError::Unavailable)?
-                }
-                _ => return Err(LookupError::Unavailable),
-            };
-            let mut endpoints = HashMap::<_, Vec<Url>>::new();
-            for (extensions, urls) in bootstrap.services {
-                for extension in extensions {
-                    endpoints
-                        .entry(extension)
-                        .or_default()
-                        .extend(urls.iter().filter(|url| url.scheme() == "https").cloned());
-                }
-            }
-            *cache = Some(Directory {
-                endpoints,
-                loaded_at: Instant::now(),
-            });
-        }
-
-        cache
-            .as_ref()
-            .and_then(|directory| directory.endpoints.get(extension))
+        let directory = self
+            .cached_directory()
+            .await
+            .map_err(|_| LookupError::Unavailable)?;
+        directory
+            .get(extension)
             .filter(|urls| !urls.is_empty())
             .cloned()
             .or_else(|| unlisted(extension))
             .ok_or(LookupError::UnsupportedExtension)
+    }
+
+    /// The directory, loaded at most once a day.
+    async fn cached_directory(&self) -> laravel::Result<HashMap<String, Vec<Url>>> {
+        if let Some(directory) = cache::get(DIRECTORY_KEY).await? {
+            return Ok(directory);
+        }
+        // Lookups that miss together wait for one load instead of each loading the directory, and
+        // the lock outlasts that load's 6-second limit.
+        cache::lock(DIRECTORY_KEY, 10.seconds())?
+            .block(6.seconds())
+            .get(async || {
+                cache::remember(DIRECTORY_KEY, 24.hours(), async || {
+                    Ok(self.directory().await?)
+                })
+                .await
+            })
+            .await
+    }
+
+    /// The HTTPS RDAP services of each extension in the IANA directory.
+    async fn directory(&self) -> Result<HashMap<String, Vec<Url>>, LookupError> {
+        let bootstrap: Bootstrap = match fetch(self.http.get(BOOTSTRAP)).await {
+            Some((status, body)) if status.is_success() => {
+                serde_json::from_slice(&body).map_err(|_| LookupError::Unavailable)?
+            }
+            _ => return Err(LookupError::Unavailable),
+        };
+        let mut endpoints = HashMap::<_, Vec<Url>>::new();
+        for (extensions, urls) in bootstrap.services {
+            for extension in extensions {
+                endpoints
+                    .entry(extension)
+                    .or_default()
+                    .extend(urls.iter().filter(|url| url.scheme() == "https").cloned());
+            }
+        }
+        Ok(endpoints)
     }
 
     pub async fn lookup(&self, domain: &str) -> Result<Registration, LookupError> {
