@@ -8,6 +8,7 @@ The browser loads the Stoplight JavaScript and CSS from jsDelivr.
 The required `domain` parameter accepts a domain name or an HTTP(S) URL.
 The API resolves the input to the registrable domain, just as the form does.
 The API is available without a key on the same host as the form and supports server-to-server calls and same-origin browser requests.
+A successful call feeds the domain's [registration history](domain-lookup.md#registration-history) but never the recent lookups.
 
 A successful `200 OK` response returns the RDAP record directly as `application/json`.
 The example below shows a record for `example.com`.

@@ -1,8 +1,11 @@
 # Quality checks
 
 The test suite uses Laravel's in-memory HTTP client and a local HTTPS server for canned IANA directory and registry responses.
-Unit tests cover domain and query validation and RDAP normalization.
-Functional tests cover the JSON and HTML contracts, redirects, embedded assets, registry fallback and the shared directory cache.
+Each functional test runs on an in-memory SQLite database that the framework's `refresh_database` migrates for it, in a transaction rolled back when the test ends.
+Numbered copies on disk are avoided because the framework can hand a copy to the next test before the previous test's connection has released it.
+Unit tests cover domain validation, the API's repeated parameter check, RDAP normalization and the fields compared between registration snapshots.
+Functional tests cover the JSON and HTML contracts, input validation, redirects, embedded assets, registry fallback, the shared directory cache, the lookup form with its CSRF and privacy handling, the recent lookups and the registration history.
+They move the application's clock with the framework's time travel instead of waiting.
 The test suite can run with network access limited to loopback after Cargo dependencies have been downloaded.
 
 Install the tools with Rust 1.99.1 active, the version used by CI.
