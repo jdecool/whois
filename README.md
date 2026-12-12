@@ -1,7 +1,7 @@
 WHOIS RDAP
 ==========
 
-Look up public domain registration information (RDAP) from a web form or a JSON API, shipped as a single self-contained binary.
+Look up public domain registration information (RDAP) from a web form or a JSON API, shipped as a single binary that keeps recent lookups and registration history in a SQLite file.
 
 ## Quickstart
 
