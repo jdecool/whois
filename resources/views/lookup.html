@@ -16,16 +16,32 @@
     <section class="search" aria-labelledby="title">
       <h1 id="title">Domain lookup</h1>
       <p>Look up public domain registration information.</p>
-      <form method="get" action="/lookup" role="search">
-        <label class="sr-only" for="domain">Domain name or URL</label>
-        <input id="domain" name="domain" type="text" value="{{ input }}" placeholder="example.com" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="2048" required{% if error %} aria-describedby="lookup-error"{% if not domain %} aria-invalid="true"{% endif %}{% endif %}>
-        <button type="submit">Search</button>
+      {% set invalid = error('domain') %}
+      <form class="lookup-form" method="post" action="/lookup" role="search">
+        {{ csrf_field() }}
+        <div class="search-field">
+          <label class="sr-only" for="domain">Domain name or URL</label>
+          <input id="domain" name="domain" type="text" value="{{ old('domain', input) }}" placeholder="example.com" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="2048" required{% if invalid or failure %} aria-describedby="lookup-error"{% if invalid %} aria-invalid="true"{% endif %}{% endif %}>
+          <button type="submit">Search</button>
+        </div>
+        <label class="privacy"><input name="private" type="checkbox"{% if old('private', private) %} checked{% endif %}><span>Private lookup<span class="privacy-hint"> · not listed in recent lookups</span></span></label>
       </form>
     </section>
-    {% if error %}
+    {% if invalid or failure %}
     <section class="sheet error" aria-labelledby="error-title">
-      <h2 id="error-title">{{ domain or "Invalid input" }}</h2>
-      <p id="lookup-error">{{ error }}</p>
+      <h2 id="error-title">{{ "Invalid input" if invalid else domain }}</h2>
+      <p id="lookup-error">{{ invalid or failure }}</p>
+    </section>
+    {% endif %}
+    {% if recent %}
+    <section class="sheet recent" aria-labelledby="recent-title">
+      <h2 id="recent-title">Recent lookups</h2>
+      <ol class="recent-lookups">
+        {% for lookup in recent %}
+        {%- set looked_up_at = lookup.looked_up_at|date("%Y-%m-%dT%H:%M:%SZ") %}
+        <li><a href="/lookup/{{ lookup.domain }}">{{ lookup.domain }}</a><time datetime="{{ looked_up_at }}">{{ looked_up_at }}</time></li>
+        {% endfor %}
+      </ol>
     </section>
     {% endif %}
     {% if registration %}

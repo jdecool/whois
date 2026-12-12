@@ -1,34 +1,48 @@
-use std::borrow::Cow;
-
-use laravel::validation::{Rule, Rules, ValidationError};
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 
+/// The domain in a search shortcut or an API call.
 #[laravel::query]
 pub(crate) struct Search {
-    pub(crate) domain: Option<String>,
+    #[validate(
+        bail,
+        required.message("Enter a domain name or URL."),
+        max_length(2048).message("Enter no more than 2,048 characters.")
+    )]
+    pub(crate) domain: String,
 }
 
-pub(crate) fn api_input(query: &str) -> Result<Cow<'_, str>, &'static str> {
-    let mut domains = form_urlencoded::parse(query.as_bytes())
-        .filter_map(|(name, value)| (name == "domain").then_some(value));
-    let input = domains.next().unwrap_or_default();
-    if domains.next().is_some() {
-        return Err("Specify the domain parameter only once.");
-    }
-    Ok(input)
+/// The lookup form.
+#[laravel::input]
+#[validate(anyone)]
+pub(crate) struct Submission {
+    #[validate(
+        bail,
+        required.message("Enter a domain name or URL."),
+        max_length(2048).message("Enter no more than 2,048 characters.")
+    )]
+    pub(crate) domain: String,
+    #[serde(default)]
+    pub(crate) private: bool,
 }
 
-pub(crate) async fn validate_input(input: &str) -> Result<(), ValidationError> {
-    let rules = Rules::new().field(
-        "domain",
-        [
-            Rule::required().message("Enter a domain name or URL."),
-            Rule::max_length(2048).message("Enter no more than 2,048 characters."),
-        ],
-    );
-    let values = Map::from_iter([("domain".into(), Value::from(input))]);
-    rules.validate(&values).await
+/// A form submission's domain and privacy choice, flashed to its result page.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Submitted {
+    pub(crate) domain: String,
+    pub(crate) private: bool,
+}
+
+impl Submitted {
+    pub(crate) const SESSION_KEY: &str = "lookup";
+}
+
+/// The API contract rejects a repeated parameter, where `Search` would silently keep the last one.
+pub(crate) fn repeats_domain(query: &str) -> bool {
+    form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, _)| name == "domain")
+        .nth(1)
+        .is_some()
 }
 
 #[cfg(test)]

@@ -1,9 +1,9 @@
 use laravel::http::{IntoResponse, Request, Response};
 use laravel::prelude::*;
-use laravel::validation::ValidationError;
+use laravel::validation::InvalidInput;
 use serde_json::json;
 
-use crate::app::http::requests::domain_lookup::{api_input, validate_input};
+use crate::app::http::requests::domain_lookup::{Search, repeats_domain};
 use crate::app::http::resources::registration::RegistrationResource;
 use crate::app::services::rdap::{self, LookupError, RdapClient};
 use crate::app::services::registration_history;
@@ -12,27 +12,28 @@ pub(crate) async fn show(
     client: Inject<RdapClient>,
     request: Request,
 ) -> laravel::Result<Response> {
-    let input = match api_input(request.uri().query().unwrap_or_default()) {
-        Ok(input) => input,
-        Err(message) => return Ok(api_error(LookupError::InvalidDomain, message)),
-    };
-
-    let input = input.trim();
-    match validate_input(input).await {
-        Ok(()) => {}
-        Err(ValidationError::Invalid(errors)) => {
-            let error = LookupError::InvalidDomain;
-            let messages = errors.errors();
-            let message = messages.get("domain").and_then(|messages| messages.first());
+    let invalid = LookupError::InvalidDomain;
+    if repeats_domain(request.uri().query().unwrap_or_default()) {
+        return Ok(api_error(
+            invalid,
+            "Specify the domain parameter only once.",
+        ));
+    }
+    let search = match request.query::<Search>().await {
+        Ok(search) => search,
+        Err(error) => {
+            let Some(errors) = error.downcast_ref::<InvalidInput>() else {
+                return Err(error);
+            };
+            let message = errors.errors().values().flatten().next();
             return Ok(api_error(
-                error,
-                message.map_or(error.message(), String::as_str),
+                invalid,
+                message.map_or(invalid.message(), String::as_str),
             ));
         }
-        Err(ValidationError::Failed(error)) => return Err(error),
-    }
+    };
 
-    let domain = match rdap::registered_domain(input) {
+    let domain = match rdap::registered_domain(&search.domain) {
         Ok(domain) => domain,
         Err(error) => return Ok(api_error(error, error.message())),
     };
