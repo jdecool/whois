@@ -1,26 +1,22 @@
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, header};
+use hyper_util::rt::TokioIo;
+use laravel::http::client::{self, HttpFake};
+use laravel::task;
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_rustls::{TlsAcceptor, rustls};
 
 use super::*;
 
 impl RdapClient {
-    pub(crate) fn for_testing(
-        bootstrap_url: String,
-        unlisted: HashMap<String, Vec<Url>>,
-        certificate: reqwest::Certificate,
-    ) -> Self {
-        Self {
-            http: Self::http_builder()
-                .no_proxy()
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(certificate)
-                .build()
-                .expect("build fixture RDAP client"),
-            bootstrap_url,
-            directory: Mutex::new(None),
-            unlisted,
-        }
-    }
-
     pub(crate) async fn expire_directory_for_testing(&self) {
         self.directory.lock().await.as_mut().unwrap().loaded_at -= DIRECTORY_TTL;
     }
@@ -146,14 +142,14 @@ fn uses_the_organization_when_the_registrar_has_no_formatted_name() {
 
 #[test]
 fn ships_a_valid_url_for_each_unlisted_rdap_service() {
-    let client = RdapClient::new().unwrap();
     for extension in ["ch", "li"] {
         assert_eq!(
-            client.unlisted[extension][0].scheme(),
+            unlisted(extension).unwrap()[0].scheme(),
             "https",
             "{extension}"
         );
     }
+    assert_eq!(unlisted("com"), None);
 }
 
 #[test]
@@ -173,4 +169,205 @@ fn uses_the_handle_when_the_registrar_has_no_formatted_name() {
         let registration = Registration::from_record(record, "rdap.example.com".into(), document);
         assert_eq!(registration.registrar.as_deref(), Some("REG-123"));
     }
+}
+
+/// An application, for the client's HTTP client and its fake.
+fn app() -> laravel::Application {
+    crate::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create()
+}
+
+/// A registry on local HTTPS and HTTP ports. The HTTP client fake answers before the transport,
+/// so only a real server can show which redirects the transport follows.
+struct Registry {
+    urls: Urls,
+    certificate: reqwest::Certificate,
+    servers: [JoinHandle<()>; 2],
+}
+
+/// What each connection needs to answer and record a request.
+#[derive(Clone)]
+struct Urls {
+    https: String,
+    http: String,
+    paths: Arc<Mutex<Vec<String>>>,
+}
+
+impl Registry {
+    async fn start() -> Self {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
+            .unwrap();
+        let tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        let https = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let urls = Urls {
+            https: format!("https://{}", https.local_addr().unwrap()),
+            http: format!("http://{}", http.local_addr().unwrap()),
+            paths: Arc::default(),
+        };
+        let tls = TlsAcceptor::from(Arc::new(tls));
+        Self {
+            servers: [
+                serve(https, Some(tls), urls.clone()),
+                serve(http, None, urls.clone()),
+            ],
+            urls,
+            certificate: reqwest::Certificate::from_der(cert.cert.der()).unwrap(),
+        }
+    }
+
+    /// Answers the IANA directory, listing this registry, and lets requests reach the registry.
+    fn fake(&self) -> HttpFake {
+        let https = &self.urls.https;
+        let directory = json!({"services": [[
+            ["com"],
+            [format!("{https}/primary/"), format!("{https}/backup/")]
+        ]]});
+        client::fake()
+            .with(BOOTSTRAP, directory)
+            .allow_stray_requests([format!("{https}/*")])
+            .prevent_stray_requests()
+    }
+
+    /// The production client, trusting this registry's certificate.
+    fn client(&self) -> RdapClient {
+        let certificate = self.certificate.clone();
+        let client = RdapClient::new();
+        RdapClient {
+            http: client.http.configure_transport(move |transport| {
+                transport
+                    .no_proxy()
+                    .add_root_certificate(certificate.clone())
+            }),
+            ..client
+        }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.urls.paths.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        for server in &self.servers {
+            server.abort();
+        }
+    }
+}
+
+fn serve(listener: TcpListener, tls: Option<TlsAcceptor>, urls: Urls) -> JoinHandle<()> {
+    task::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (tls, urls) = (tls.clone(), urls.clone());
+            task::spawn(async move {
+                match tls {
+                    Some(tls) => {
+                        if let Ok(stream) = tls.accept(stream).await {
+                            connection(stream, urls).await;
+                        }
+                    }
+                    None => connection(stream, urls).await,
+                }
+            });
+        }
+    })
+}
+
+async fn connection(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, urls: Urls) {
+    let service = service_fn(|request: Request<Incoming>| {
+        let path = request.uri().path();
+        urls.paths.lock().unwrap().push(path.to_owned());
+        let response = respond(path, &request, &urls);
+        async { Ok::<_, Infallible>(response) }
+    });
+    let _ = http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+}
+
+fn respond(path: &str, request: &Request<Incoming>, urls: &Urls) -> Response<String> {
+    let redirect = |location: &str| {
+        Response::builder()
+            .status(302)
+            .header(header::LOCATION, location)
+            .body(String::new())
+            .unwrap()
+    };
+    let record = "/backup/domain/example.com";
+    match path {
+        "/primary/domain/redirect.com" | "/redirect/three" => redirect(record),
+        "/primary/domain/redirect-limit.com" => redirect("/redirect/one"),
+        "/redirect/one" => redirect("/redirect/two"),
+        "/redirect/two" => redirect("/redirect/three"),
+        "/primary/domain/cross-origin.com" => redirect(&format!(
+            "{}{record}",
+            urls.https.replace("127.0.0.1", "localhost")
+        )),
+        "/primary/domain/insecure.com" => redirect(&format!("{}{record}", urls.http)),
+        "/backup/domain/example.com"
+            if request
+                .headers()
+                .get(header::ACCEPT)
+                .is_some_and(|accept| accept == "application/rdap+json, application/json") =>
+        {
+            Response::new(json!({"objectClassName": "domain"}).to_string())
+        }
+        _ => Response::builder().status(503).body(String::new()).unwrap(),
+    }
+}
+
+#[laravel::test(app = app)]
+async fn follows_same_origin_redirects_up_to_three_times() {
+    let registry = Registry::start().await;
+    let _fake = registry.fake();
+    let client = registry.client();
+    assert!(client.lookup("redirect.com").await.is_ok());
+    assert_eq!(
+        client.lookup("redirect-limit.com").await.err(),
+        Some(LookupError::Unavailable)
+    );
+    assert_eq!(
+        registry.paths(),
+        [
+            "/primary/domain/redirect.com",
+            "/backup/domain/example.com",
+            "/primary/domain/redirect-limit.com",
+            "/redirect/one",
+            "/redirect/two",
+            "/redirect/three",
+            "/backup/domain/redirect-limit.com",
+        ]
+    );
+}
+
+#[laravel::test(app = app)]
+async fn refuses_redirects_to_another_origin_or_to_http() {
+    let registry = Registry::start().await;
+    let _fake = registry.fake();
+    let client = registry.client();
+    for domain in ["cross-origin.com", "insecure.com"] {
+        assert_eq!(
+            client.lookup(domain).await.err(),
+            Some(LookupError::Unavailable),
+            "{domain}"
+        );
+    }
+    assert_eq!(
+        registry.paths(),
+        [
+            "/primary/domain/cross-origin.com",
+            "/backup/domain/cross-origin.com",
+            "/primary/domain/insecure.com",
+            "/backup/domain/insecure.com",
+        ]
+    );
 }

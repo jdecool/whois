@@ -11,15 +11,15 @@ name = "app"
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
 psl = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 url = { version = "2", features = ["serde"] }
 
+# The framework has no TLS server for testing the RDAP client's transport against.
 [dev-dependencies]
-http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["net", "rt"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

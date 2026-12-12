@@ -5,17 +5,18 @@ use std::ops::Deref;
 use laravel::Application;
 use laravel::db::{self, col};
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::client::{self, HttpFake};
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse};
 use laravel::time::{Timestamp, ToSpan};
 use serde_json::{Value, json};
 
-use crate::services::rdap::RdapClient;
-use registry::Registry;
+use registry::{BOOTSTRAP, REGISTRY};
 
 const API: &str = "/api/v1/rdap";
 
 struct TestApp {
     app: Application,
+    registry: HttpFake,
 }
 
 impl Deref for TestApp {
@@ -27,6 +28,17 @@ impl Deref for TestApp {
 }
 
 impl TestApp {
+    /// An application, built by `builder`, whose outgoing requests reach the fake registry.
+    async fn new(builder: ApplicationBuilder) -> Self {
+        let app = builder.create();
+        let registry = app.scope(async || registry::fake()).await;
+        Self { app, registry }
+    }
+
+    fn requested(&self) -> Vec<String> {
+        registry::requested(&self.registry)
+    }
+
     async fn submit(&self, domain: &str, private: bool) -> TestResponse {
         let mut form = vec![("domain", domain)];
         if private {
@@ -72,14 +84,10 @@ fn with_database_url(url: &str) -> ApplicationBuilder {
 }
 
 /// An application whose migrated database rolls back what the test wrote.
-fn app(registry: &Registry) -> TestApp {
+async fn app() -> TestApp {
     // In memory, each test migrates a database of its own: numbered file copies are shared between
     // tests, and a test could reuse one before the previous test's rollback released it.
-    let app = with_database_url("sqlite::memory:")
-        .refresh_database()
-        .create();
-    app.swap(registry.client());
-    TestApp { app }
+    TestApp::new(with_database_url("sqlite::memory:").refresh_database()).await
 }
 
 fn assert_api_error(response: &TestResponse, status: u16, code: &str, message: &str) {
@@ -91,8 +99,7 @@ fn assert_api_error(response: &TestResponse, status: u16, code: &str, message: &
 
 #[tokio::test]
 async fn api_returns_the_normalized_record_and_preserves_the_registry_document() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     app.get(format!(
         "{API}?domain=%20https%3A%2F%2Fwww.example.com%2Fpath%20"
     ))
@@ -106,45 +113,47 @@ async fn api_returns_the_normalized_record_and_preserves_the_registry_document()
         "events": [{"action": "registration", "date": "2020-01-01T00:00:00Z"}],
         "statuses": ["active"],
         "nameservers": ["ns1.example.net", "ns2.example.net"],
-        "source": "127.0.0.1",
+        "source": "rdap.registry.test",
         "rdap": registry::record()
     }));
     assert_eq!(
-        registry.paths(),
+        app.requested(),
         [
-            "/bootstrap",
-            "/primary/domain/example.com",
-            "/backup/domain/example.com"
+            BOOTSTRAP.to_owned(),
+            format!("{REGISTRY}/primary/domain/example.com"),
+            format!("{REGISTRY}/backup/domain/example.com"),
         ]
     );
+    let user_agent = concat!("whois-rdap/", env!("CARGO_PKG_VERSION"));
+    app.registry
+        .assert_sent_count(3)
+        .assert_not_sent(|request| !request.has_header("user-agent", user_agent));
 }
 
 #[tokio::test]
 async fn api_uses_an_unlisted_rdap_service_only_when_the_directory_has_none() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     app.get(format!("{API}?domain=www.example.li"))
         .await
         .assert_ok()
         .assert_json_path("domain", "example.li")
         .assert_json_path("registrar", "Example Registrar");
-    app.get(format!("{API}?domain=example.net"))
+    app.get(format!("{API}?domain=example.ch"))
         .await
         .assert_ok();
     assert_eq!(
-        registry.paths(),
+        app.requested(),
         [
-            "/bootstrap",
-            "/unlisted/domain/example.li",
-            "/primary/domain/example.net",
+            BOOTSTRAP.to_owned(),
+            "https://rdap.nic.li/domain/example.li".to_owned(),
+            format!("{REGISTRY}/ch/domain/example.ch"),
         ]
     );
 }
 
 #[tokio::test]
 async fn api_rejects_invalid_input_without_contacting_the_registry() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     let longest = format!("?domain={}", "a".repeat(2048));
     let too_long = format!("?domain={}", "a".repeat(2049));
     for (query, message) in [
@@ -171,13 +180,12 @@ async fn api_rejects_invalid_input_without_contacting_the_registry() {
             message,
         );
     }
-    assert!(registry.paths().is_empty());
+    assert!(app.requested().is_empty());
 }
 
 #[tokio::test]
 async fn api_translates_registry_failures_to_stable_errors() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     for domain in ["example.org", "example.fr"] {
         assert_api_error(
             &app.get(format!("{API}?domain={domain}")).await,
@@ -192,7 +200,7 @@ async fn api_translates_registry_failures_to_stable_errors() {
         "not_found",
         "The RDAP service found no record for this domain.",
     );
-    for domain in ["broken.com", "large.com", "cross-origin.com"] {
+    for domain in ["broken.com", "large.com"] {
         assert_api_error(
             &app.get(format!("{API}?domain={domain}")).await,
             502,
@@ -200,28 +208,22 @@ async fn api_translates_registry_failures_to_stable_errors() {
             "The RDAP service is temporarily unavailable. Try again in a moment.",
         );
     }
-    assert_eq!(
-        registry.paths(),
-        [
-            "/bootstrap",
-            "/primary/domain/missing.com",
-            "/primary/domain/broken.com",
-            "/backup/domain/broken.com",
-            "/primary/domain/large.com",
-            "/backup/domain/large.com",
-            "/primary/domain/cross-origin.com",
-            "/backup/domain/cross-origin.com",
-        ]
-    );
+    let mut requested = vec![BOOTSTRAP.to_owned()];
+    for path in [
+        "primary/domain/missing.com",
+        "primary/domain/broken.com",
+        "backup/domain/broken.com",
+        "primary/domain/large.com",
+        "backup/domain/large.com",
+    ] {
+        requested.push(format!("{REGISTRY}/{path}"));
+    }
+    assert_eq!(app.requested(), requested);
 }
 
 #[tokio::test]
-async fn api_handles_same_origin_registry_redirects_and_the_response_size_boundary() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
-    app.get(format!("{API}?domain=redirect.com"))
-        .await
-        .assert_ok();
+async fn api_accepts_a_registry_answer_at_the_size_limit() {
+    let app = app().await;
     let response = app.get(format!("{API}?domain=exact-limit.com")).await;
     response.assert_ok();
     let json = response.json();
@@ -233,43 +235,17 @@ async fn api_handles_same_origin_registry_redirects_and_the_response_size_bounda
         assert_eq!(json[key], json!([]));
     }
     assert_eq!(
-        registry.paths(),
+        app.requested(),
         [
-            "/bootstrap",
-            "/primary/domain/redirect.com",
-            "/backup/domain/example.com",
-            "/primary/domain/exact-limit.com",
-        ]
-    );
-}
-
-#[tokio::test]
-async fn api_stops_following_registry_redirects_at_the_limit() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
-    assert_api_error(
-        &app.get(format!("{API}?domain=redirect-limit.com")).await,
-        502,
-        "rdap_unavailable",
-        "The RDAP service is temporarily unavailable. Try again in a moment.",
-    );
-    assert_eq!(
-        registry.paths(),
-        [
-            "/bootstrap",
-            "/primary/domain/redirect-limit.com",
-            "/redirect/one",
-            "/redirect/two",
-            "/redirect/three",
-            "/backup/domain/redirect-limit.com",
+            BOOTSTRAP.to_owned(),
+            format!("{REGISTRY}/primary/domain/exact-limit.com"),
         ]
     );
 }
 
 #[tokio::test]
 async fn web_and_api_share_the_directory_and_refresh_it_after_expiry() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     app.get("/lookup/example.net")
         .await
         .assert_ok()
@@ -279,15 +255,12 @@ async fn web_and_api_share_the_directory_and_refresh_it_after_expiry() {
     app.get(format!("{API}?domain=example.net"))
         .await
         .assert_ok();
+    let example = format!("{REGISTRY}/primary/domain/example.net");
     assert_eq!(
-        registry.paths(),
-        [
-            "/bootstrap",
-            "/primary/domain/example.net",
-            "/primary/domain/example.net",
-        ]
+        app.requested(),
+        [BOOTSTRAP.to_owned(), example.clone(), example.clone()]
     );
-    app.resolve::<RdapClient>()
+    app.resolve::<crate::services::rdap::RdapClient>()
         .await
         .expire_directory_for_testing()
         .await;
@@ -295,21 +268,20 @@ async fn web_and_api_share_the_directory_and_refresh_it_after_expiry() {
         .await
         .assert_ok();
     assert_eq!(
-        registry.paths(),
+        app.requested(),
         [
-            "/bootstrap",
-            "/primary/domain/example.net",
-            "/primary/domain/example.net",
-            "/bootstrap",
-            "/primary/domain/example.net",
+            BOOTSTRAP.to_owned(),
+            example.clone(),
+            example.clone(),
+            BOOTSTRAP.to_owned(),
+            example,
         ]
     );
 }
 
 #[tokio::test]
 async fn web_routes_validate_redirect_and_serve_embedded_assets() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     app.get("/")
         .await
         .assert_ok()
@@ -347,7 +319,7 @@ async fn web_routes_validate_redirect_and_serve_embedded_assets() {
         .assert_ok()
         .assert_header_contains("content-type", "application/yaml")
         .assert_see("/api/v1/rdap:");
-    assert!(registry.paths().is_empty());
+    assert!(app.requested().is_empty());
     app.get("/lookup/missing.com")
         .await
         .assert_status(404)
@@ -356,8 +328,7 @@ async fn web_routes_validate_redirect_and_serve_embedded_assets() {
 
 #[tokio::test]
 async fn successful_web_and_api_lookups_record_a_snapshot_only_when_the_registration_changes() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     // SQLite keeps timestamps to the microsecond, and some clocks tick in nanoseconds.
     app.freeze_second();
     app.get("/lookup/example.net").await.assert_ok();
@@ -411,21 +382,17 @@ async fn successful_web_and_api_lookups_record_a_snapshot_only_when_the_registra
 
 #[tokio::test]
 async fn a_changed_registration_adds_a_snapshot_and_migrating_again_keeps_it() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     app.get("/lookup/example.net").await.assert_ok();
-    let mut changed = app
-        .resolve::<RdapClient>()
+    let mut changed = registry::record();
+    changed["status"] = json!(["client hold", "active"]);
+    let _changed = app
+        .scope(async || client::fake().with("*/domain/example.net", changed))
+        .await;
+    app.get("/lookup/example.net").await.assert_ok();
+    app.get(format!("{API}?domain=example.net"))
         .await
-        .lookup("example.net")
-        .await
-        .unwrap();
-    changed.statuses.push("client hold".to_owned());
-    app.scope(async || {
-        crate::services::registration_history::record("example.net", &changed).await;
-        crate::services::registration_history::record("example.net", &changed).await;
-    })
-    .await;
+        .assert_ok();
     app.command("migrate --force").await.assert_successful();
     let snapshots = app.snapshots().await;
     assert_eq!(snapshots.len(), 2);
@@ -434,12 +401,10 @@ async fn a_changed_registration_adds_a_snapshot_and_migrating_again_keeps_it() {
 
 #[tokio::test]
 async fn lookups_still_succeed_when_the_database_is_unusable() {
-    let registry = Registry::start().await;
     let directory =
         std::env::temp_dir().join(format!("whois-rdap-test-dir-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let app = configure(&directory).create();
-    app.swap(registry.client());
+    let app = TestApp::new(configure(&directory)).await;
     app.get("/lookup/example.net")
         .await
         .assert_ok()
@@ -462,8 +427,7 @@ async fn lookups_still_succeed_when_the_database_is_unusable() {
 
 #[tokio::test]
 async fn public_form_lookups_are_listed_newest_first_and_others_count_nowhere() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     app.freeze_time();
     app.get("/")
         .await
@@ -539,8 +503,7 @@ async fn public_form_lookups_are_listed_newest_first_and_others_count_nowhere() 
 
 #[tokio::test]
 async fn private_form_lookups_stay_out_of_the_list_and_tick_the_box_once() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     app.submit("example.net", true)
         .await
         .assert_redirect_to("/lookup/example.net")
@@ -569,8 +532,7 @@ async fn private_form_lookups_stay_out_of_the_list_and_tick_the_box_once() {
 
 #[tokio::test]
 async fn a_lookup_submitted_in_another_tab_never_makes_a_private_one_public() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     let private = app.submit("example.li", true).await;
     let public = app
         .post("/lookup")
@@ -587,8 +549,7 @@ async fn a_lookup_submitted_in_another_tab_never_makes_a_private_one_public() {
 
 #[tokio::test]
 async fn invalid_submissions_go_back_to_the_form_with_the_input_and_the_privacy_choice() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     for (input, message) in [
         ("", "Enter a domain name or URL."),
         ("localhost", "Enter a valid domain name or URL"),
@@ -623,14 +584,13 @@ async fn invalid_submissions_go_back_to_the_form_with_the_input_and_the_privacy_
                 .assert_see_html(checkbox);
         }
     }
-    assert!(registry.paths().is_empty());
+    assert!(app.requested().is_empty());
     assert!(app.recent().await.is_empty());
 }
 
 #[tokio::test]
 async fn submissions_failing_the_csrf_check_open_the_result_without_counting() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     let home = app.get("/").header("sec-fetch-site", "none").await;
     let html = home.text();
     let token = html
@@ -672,8 +632,7 @@ async fn submissions_failing_the_csrf_check_open_the_result_without_counting() {
 
 #[tokio::test]
 async fn the_list_keeps_the_ten_latest_domains_once_each() {
-    let registry = Registry::start().await;
-    let app = app(&registry);
+    let app = app().await;
     app.get("/up").await.assert_ok();
     let record = async |domain: String| {
         // A millisecond apart, so the order relies on sub-second precision.

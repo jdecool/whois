@@ -1,6 +1,7 @@
 # Quality checks
 
-The test suite uses Laravel's in-memory HTTP client and a local HTTPS server for canned IANA directory and registry responses.
+The test suite makes requests to the application through Laravel's in-memory HTTP client, and answers the application's requests to the IANA directory and the registries with canned responses from the framework's HTTP client fake.
+Unit tests of the RDAP client fake only the IANA directory and let its requests reach a local HTTPS registry, so they cover its transport settings: HTTPS only, and redirects followed only within the same origin, up to 3 redirects (4 requests).
 Each functional test runs on an in-memory SQLite database that the framework's `refresh_database` migrates for it, in a transaction rolled back when the test ends.
 Numbered copies on disk are avoided because the framework can hand a copy to the next test before the previous test's connection has released it.
 Unit tests cover domain validation, the API's repeated parameter check, RDAP normalization and the fields compared between registration snapshots.

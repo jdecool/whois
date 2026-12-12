@@ -3,6 +3,10 @@ use std::time::{Duration, Instant};
 
 use laravel::container::singleton;
 use laravel::http::StatusCode;
+use laravel::http::client::{Client, PendingRequest, reqwest};
+use laravel::stream::TryStreamExt;
+use laravel::task;
+use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -120,54 +124,41 @@ struct Directory {
 }
 
 pub struct RdapClient {
-    http: reqwest::Client,
-    bootstrap_url: String,
+    http: Client,
     directory: Mutex<Option<Directory>>,
-    unlisted: HashMap<String, Vec<Url>>,
 }
 
 #[singleton]
 async fn rdap_client() -> laravel::Result<RdapClient> {
-    Ok(RdapClient::new()?)
+    Ok(RdapClient::new())
 }
 
 impl RdapClient {
-    pub fn new() -> Result<Self, reqwest::Error> {
-        Ok(Self {
-            http: Self::http_builder().build()?,
-            bootstrap_url: BOOTSTRAP.to_owned(),
-            directory: Mutex::new(None),
-            unlisted: UNLISTED_SERVICES
-                .iter()
-                .map(|(extension, url)| {
-                    (
-                        (*extension).to_owned(),
-                        vec![Url::parse(url).expect("valid unlisted RDAP service URL")],
-                    )
-                })
-                .collect(),
-        })
-    }
-
-    fn http_builder() -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
-            .connect_timeout(Duration::from_secs(3))
+    pub fn new() -> Self {
+        let http = Client::new()
+            .connect_timeout(3.seconds())
             .user_agent(concat!("whois-rdap/", env!("CARGO_PKG_VERSION")))
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() < 4
-                    && attempt.url().scheme() == "https"
-                    && attempt
-                        .previous()
-                        .first()
-                        .is_some_and(|origin| origin.origin() == attempt.url().origin())
-                {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
+            .configure_transport(|transport| {
+                transport
+                    .https_only(true)
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.previous().len() < 4
+                            && attempt.url().scheme() == "https"
+                            && attempt
+                                .previous()
+                                .first()
+                                .is_some_and(|origin| origin.origin() == attempt.url().origin())
+                        {
+                            attempt.follow()
+                        } else {
+                            attempt.stop()
+                        }
+                    }))
+            });
+        Self {
+            http,
+            directory: Mutex::new(None),
+        }
     }
 
     async fn endpoints(&self, extension: &str) -> Result<Vec<Url>, LookupError> {
@@ -176,15 +167,12 @@ impl RdapClient {
             .as_ref()
             .is_none_or(|directory| directory.loaded_at.elapsed() >= DIRECTORY_TTL)
         {
-            let response = self
-                .http
-                .get(&self.bootstrap_url)
-                .send()
-                .await
-                .map_err(|_| LookupError::Unavailable)?
-                .error_for_status()
-                .map_err(|_| LookupError::Unavailable)?;
-            let bootstrap: Bootstrap = read_json(response).await?;
+            let bootstrap: Bootstrap = match fetch(self.http.get(BOOTSTRAP)).await {
+                Some((status, body)) if status.is_success() => {
+                    serde_json::from_slice(&body).map_err(|_| LookupError::Unavailable)?
+                }
+                _ => return Err(LookupError::Unavailable),
+            };
             let mut endpoints = HashMap::<_, Vec<Url>>::new();
             for (extensions, urls) in bootstrap.services {
                 for extension in extensions {
@@ -204,8 +192,8 @@ impl RdapClient {
             .as_ref()
             .and_then(|directory| directory.endpoints.get(extension))
             .filter(|urls| !urls.is_empty())
-            .or_else(|| self.unlisted.get(extension))
             .cloned()
+            .or_else(|| unlisted(extension))
             .ok_or(LookupError::UnsupportedExtension)
     }
 
@@ -218,20 +206,18 @@ impl RdapClient {
             path.pop_if_empty().push("domain").push(domain);
             drop(path);
             let source = endpoint.host_str().unwrap_or_default().to_owned();
-            let Ok(response) = self
+            let request = self
                 .http
                 .get(endpoint)
-                .header("Accept", "application/rdap+json, application/json")
-                .send()
-                .await
-            else {
+                .accept("application/rdap+json, application/json");
+            let Some((status, body)) = fetch(request).await else {
                 continue;
             };
-            if response.status() == StatusCode::NOT_FOUND {
+            if status == StatusCode::NOT_FOUND {
                 return Err(LookupError::NotFound);
             }
-            if response.status().is_success()
-                && let Ok(document) = read_json::<Value>(response).await
+            if status.is_success()
+                && let Ok(document) = serde_json::from_slice::<Value>(&body)
                 && let Ok(record) = DomainRecord::deserialize(&document)
                 && record.object_class_name == "domain"
             {
@@ -242,21 +228,33 @@ impl RdapClient {
     }
 }
 
-async fn read_json<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
-) -> Result<T, LookupError> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| LookupError::Unavailable)?
-    {
-        if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(LookupError::Unavailable);
+fn unlisted(extension: &str) -> Option<Vec<Url>> {
+    UNLISTED_SERVICES
+        .iter()
+        .find(|(unlisted, _)| *unlisted == extension)
+        .map(|(_, url)| vec![Url::parse(url).expect("valid unlisted RDAP service URL")])
+}
+
+/// The response's status, with its body when successful, or `None` when the request fails, the
+/// response takes longer than 6 seconds, or the body exceeds `MAX_RESPONSE_BYTES`.
+async fn fetch(request: PendingRequest) -> Option<(StatusCode, Vec<u8>)> {
+    // A streamed body can stop at the size limit, but its timeout limits each read, not the whole.
+    let read = async {
+        let response = request.stream().await.ok()?;
+        let status = response.status();
+        let mut body = Vec::new();
+        if response.successful() {
+            let mut chunks = response.chunks();
+            while let Some(chunk) = chunks.try_next().await.ok()? {
+                if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
         }
-        bytes.extend(chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| LookupError::Unavailable)
+        Some((status, body))
+    };
+    task::timeout(6.seconds(), read).await.ok().flatten()
 }
 
 #[derive(Deserialize)]

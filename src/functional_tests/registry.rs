@@ -1,92 +1,23 @@
-use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
-
-use http_body_util::Full;
-use hyper::body::{Bytes, Incoming};
-use hyper::{Request, Response, StatusCode, header, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use laravel::http::client::{self, FakeResponse, HttpFake, Request};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, task::JoinHandle};
-use tokio_rustls::{TlsAcceptor, rustls};
 
-use crate::services::rdap::RdapClient;
+pub(super) const BOOTSTRAP: &str = "https://data.iana.org/rdap/dns.json";
+pub(super) const REGISTRY: &str = "https://rdap.registry.test";
 
-pub(super) struct Registry {
-    base: String,
-    certificate: reqwest::Certificate,
-    paths: Arc<Mutex<Vec<String>>>,
-    task: JoinHandle<()>,
+/// Answers the IANA directory and the registries' RDAP services with canned responses.
+///
+/// Call it inside the application, whose outgoing requests it answers while it lives.
+pub(super) fn fake() -> HttpFake {
+    client::fake().with("*", respond).prevent_stray_requests()
 }
 
-impl Registry {
-    pub(super) async fn start() -> Self {
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
-            .expect("generate fixture certificate");
-        let certificate = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
-        let tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
-                    .into(),
-            )
-            .unwrap();
-        let tls = TlsAcceptor::from(Arc::new(tls));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("https://{}", listener.local_addr().unwrap());
-        let paths = Arc::new(Mutex::new(Vec::new()));
-        let requests = Arc::clone(&paths);
-        let fixture_base = base.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let tls = tls.clone();
-                let base = fixture_base.clone();
-                let requests = Arc::clone(&requests);
-                tokio::spawn(async move {
-                    let Ok(stream) = tls.accept(stream).await else {
-                        return;
-                    };
-                    let service = service_fn(|request: Request<Incoming>| {
-                        let path = request.uri().path();
-                        requests.lock().unwrap().push(path.to_owned());
-                        let response = response_for(&base, path, &request);
-                        async { Ok::<_, Infallible>(response) }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
-        Self {
-            base,
-            certificate,
-            paths,
-            task,
-        }
-    }
-
-    pub(super) fn client(&self) -> RdapClient {
-        let unlisted: reqwest::Url = format!("{}/unlisted/", self.base).parse().unwrap();
-        RdapClient::for_testing(
-            format!("{}/bootstrap", self.base),
-            ["li", "net"]
-                .into_iter()
-                .map(|extension| (extension.to_owned(), vec![unlisted.clone()]))
-                .collect(),
-            self.certificate.clone(),
-        )
-    }
-
-    pub(super) fn paths(&self) -> Vec<String> {
-        self.paths.lock().unwrap().clone()
-    }
-}
-
-impl Drop for Registry {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+/// The URLs the application requested, in order.
+pub(super) fn requested(registry: &HttpFake) -> Vec<String> {
+    registry
+        .sent()
+        .iter()
+        .map(|request| request.url().to_owned())
+        .collect()
 }
 
 pub(super) fn record() -> Value {
@@ -113,68 +44,49 @@ pub(super) fn record() -> Value {
     })
 }
 
-fn response_for(base: &str, path: &str, request: &Request<Incoming>) -> Response<Full<Bytes>> {
+fn respond(request: &Request) -> FakeResponse {
+    let url = request.url();
+    let path = url.strip_prefix(REGISTRY).unwrap_or(url);
     let (status, body) = match path {
-        "/bootstrap" => (
-            StatusCode::OK,
+        BOOTSTRAP => (
+            200,
             json!({"services": [
-                [["com", "net"], [format!("{base}/primary/"), format!("{base}/backup/")]],
-                [["org"], [format!("http://{}/insecure/", base.trim_start_matches("https://"))]]
+                [["com", "net"], [format!("{REGISTRY}/primary/"), format!("{REGISTRY}/backup/")]],
+                [["org"], ["http://rdap.registry.test/insecure/"]],
+                [["ch"], [format!("{REGISTRY}/ch/")]]
             ]})
             .to_string(),
         ),
-        "/primary/domain/example.com" => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
-        "/primary/domain/missing.com" => (StatusCode::NOT_FOUND, String::new()),
-        "/primary/domain/broken.com" => (StatusCode::OK, r#"{"objectClassName":"entity"}"#.into()),
-        "/backup/domain/broken.com" => (StatusCode::OK, "invalid JSON".into()),
+        "/primary/domain/example.com" => (503, String::new()),
+        "/primary/domain/missing.com" => (404, String::new()),
+        "/primary/domain/broken.com" => (200, r#"{"objectClassName":"entity"}"#.into()),
+        "/backup/domain/broken.com" => (200, "invalid JSON".into()),
         "/primary/domain/large.com" => (
-            StatusCode::OK,
+            200,
             format!(
                 r#"{{"objectClassName":"domain","padding":"{}"}}"#,
                 "x".repeat(2 * 1024 * 1024)
             ),
         ),
         "/primary/domain/exact-limit.com" => (
-            StatusCode::OK,
+            200,
             format!(
                 r#"{{"objectClassName":"domain","padding":"{}"}}"#,
                 "x".repeat(2 * 1024 * 1024 - r#"{"objectClassName":"domain","padding":""}"#.len())
             ),
         ),
-        "/primary/domain/redirect.com" => return redirect("/backup/domain/example.com"),
-        "/primary/domain/redirect-limit.com" => return redirect("/redirect/one"),
-        "/redirect/one" => return redirect("/redirect/two"),
-        "/redirect/two" => return redirect("/redirect/three"),
-        "/redirect/three" => return redirect("/backup/domain/example.com"),
-        "/primary/domain/cross-origin.com" => {
-            return redirect(&format!(
-                "{}/backup/domain/example.com",
-                base.replace("127.0.0.1", "localhost")
-            ));
-        }
         "/backup/domain/example.com"
         | "/primary/domain/example.net"
-        | "/unlisted/domain/example.li"
-            if request
-                .headers()
-                .get(header::ACCEPT)
-                .is_some_and(|accept| accept == "application/rdap+json, application/json") =>
+        | "/ch/domain/example.ch"
+        | "https://rdap.nic.li/domain/example.li"
+            if request.has_header("accept", "application/rdap+json, application/json") =>
         {
-            (StatusCode::OK, record().to_string())
+            (200, record().to_string())
         }
-        _ => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+        _ => (503, String::new()),
     };
-    Response::builder()
+    client::response()
         .status(status)
-        .header(header::CONTENT_TYPE, "application/rdap+json")
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
-}
-
-fn redirect(location: &str) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(StatusCode::FOUND)
-        .header(header::LOCATION, location)
-        .body(Full::default())
-        .unwrap()
+        .header("content-type", "application/rdap+json")
+        .body(body)
 }
