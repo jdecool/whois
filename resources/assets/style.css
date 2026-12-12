@@ -9,6 +9,7 @@
   --accent: #0066cc;
   --accent-hover: #0056ad;
   --accent-active: #004687;
+  --link: #0066cc;
   --focus: #146dd1;
   --tint: #eaf3ff;
   --tint-ink: #004b95;
@@ -29,6 +30,7 @@
     --line: #414147;
     --control-line: #767680;
     --focus: #8abcff;
+    --link: #8abcff;
     --tint: #17314b;
     --tint-ink: #b4d7ff;
     --error: #ffb0aa;
@@ -73,21 +75,32 @@ h1 {
   text-wrap: balance;
 }
 .search p { margin: .875rem auto 1.5rem; color: var(--muted); text-wrap: pretty; }
-form {
+.lookup-form { margin: auto; max-width: 38rem; }
+.search-field {
   display: flex;
   gap: .375rem;
-  margin: auto;
-  max-width: 38rem;
   padding: .375rem;
   background: var(--surface);
   border: 1px solid var(--control-line);
   border-radius: var(--radius);
 }
-form:has(input[aria-invalid="true"]) { border-color: var(--error-line); }
-input, button { min-height: 2.75rem; font: inherit; border: 0; border-radius: .625rem; }
-input { flex: 1; min-width: 0; padding: .5rem .75rem; background: transparent; color: var(--ink); caret-color: var(--focus); }
-input::placeholder { color: var(--muted); opacity: 1; }
-input:focus-visible { outline-offset: -2px; }
+.search-field:has(input[aria-invalid="true"]) { border-color: var(--error-line); }
+.search-field input, button { min-height: 2.75rem; font: inherit; border: 0; border-radius: .625rem; }
+.search-field input { flex: 1; min-width: 0; padding: .5rem .75rem; background: transparent; color: var(--ink); caret-color: var(--focus); }
+.search-field input::placeholder { color: var(--muted); opacity: 1; }
+.search-field input:focus-visible { outline-offset: -2px; }
+.privacy {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  min-height: 2.75rem;
+  margin-top: .375rem;
+  padding-inline: .25rem;
+  font-size: .875rem;
+  cursor: pointer;
+}
+.privacy input { flex: none; width: 1.125rem; height: 1.125rem; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.privacy-hint { color: var(--muted); }
 button { padding: .5rem .95rem; background: var(--accent); color: white; font-weight: 650; cursor: pointer; }
 button:hover { background: var(--accent-hover); }
 button:active { background: var(--accent-active); }
@@ -120,6 +133,21 @@ ul { list-style: none; padding: 0; margin: 0; }
 .nameservers li + li { margin-top: .125rem; }
 .statuses { display: flex; flex-wrap: wrap; gap: .375rem; }
 .statuses li { background: var(--tint); color: var(--tint-ink); padding: .125rem .5rem; border-radius: .375rem; font-size: .8125rem; }
+
+.recent h2 { margin-bottom: .625rem; font-size: 1.25rem; letter-spacing: -.02em; }
+.recent-lookups { list-style: none; margin: 0; padding: 0; }
+.recent-lookups li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .25rem 1rem;
+  padding: .625rem 0;
+  border-top: 1px solid var(--line);
+}
+.recent-lookups a { color: var(--link); font-weight: 550; text-decoration: none; text-underline-offset: .2em; }
+.recent-lookups a:hover { text-decoration: underline; }
+.recent-lookups time { color: var(--muted); font-size: .875rem; }
 
 .rdap-details { margin-top: 1.375rem; padding-top: 1rem; border-top: 1px solid var(--line); }
 .rdap-details h3 { margin-bottom: .625rem; font-size: 1.25rem; letter-spacing: -.02em; }
@@ -172,6 +200,6 @@ ul { list-style: none; padding: 0; margin: 0; }
   .rdap-content { margin-inline: .5rem; }
 }
 @media (max-width: 22rem) {
-  form { flex-direction: column; }
-  input { flex: auto; width: 100%; }
+  .search-field { flex-direction: column; }
+  .search-field input { flex: auto; width: 100%; }
 }

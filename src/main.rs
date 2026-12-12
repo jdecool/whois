@@ -30,12 +30,17 @@ fn application(builder: ApplicationBuilder, rdap: RdapClient) -> ApplicationBuil
         .with_services(move |services| {
             services.instance(rdap);
         })
+        .with_errors(|errors, _| {
+            errors
+                .render(app::http::controllers::domain_lookup::invalid_submission)
+                .render(app::http::controllers::domain_lookup::expired_submission);
+        })
         .with_views(|views, _| {
             views.namespace("whois", laravel::embed!("resources/views"));
         })
         .with_routing(|routing, _| {
             routing.assets("whois", laravel::embed!("resources/assets"));
-            routing.health("/up").routes(routes::web::register);
+            routing.health("/up").web(routes::web::register);
             routing.api(routes::api::register);
         })
 }

@@ -6,7 +6,7 @@ use laravel::Application;
 use laravel::db::{self, col};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse};
-use laravel::time::Timestamp;
+use laravel::time::{Timestamp, ToSpan};
 use serde_json::{Value, json};
 
 use crate::{app::services::rdap::RdapClient, application};
@@ -27,6 +27,25 @@ impl Deref for TestApp {
 }
 
 impl TestApp {
+    async fn submit(&self, domain: &str, private: bool) -> TestResponse {
+        let mut form = vec![("domain", domain)];
+        if private {
+            form.push(("private", "on"));
+        }
+        self.post("/lookup").form(form).await
+    }
+
+    async fn recent(&self) -> Vec<String> {
+        self.scope(async || {
+            crate::app::services::recent_lookups::latest()
+                .await
+                .into_iter()
+                .map(|lookup| lookup.domain)
+                .collect()
+        })
+        .await
+    }
+
     async fn snapshots(&self) -> Vec<(String, Value)> {
         self.scope(async || {
             db::table("registration_snapshots")
@@ -125,6 +144,7 @@ async fn api_uses_an_unlisted_rdap_service_only_when_the_directory_has_none() {
 async fn api_rejects_invalid_input_without_contacting_the_registry() {
     let registry = Registry::start().await;
     let app = app(&registry);
+    let longest = format!("?domain={}", "a".repeat(2048));
     let too_long = format!("?domain={}", "a".repeat(2049));
     for (query, message) in [
         ("", "Enter a domain name or URL."),
@@ -135,6 +155,10 @@ async fn api_rejects_invalid_input_without_contacting_the_registry() {
         ),
         (
             "?domain=127.0.0.1",
+            "Enter a valid domain name or URL, such as example.com.",
+        ),
+        (
+            longest.as_str(),
             "Enter a valid domain name or URL, such as example.com.",
         ),
         (too_long.as_str(), "Enter no more than 2,048 characters."),
@@ -421,5 +445,247 @@ async fn lookups_still_succeed_when_the_database_is_unusable() {
     app.get(format!("{API}?domain=example.net"))
         .await
         .assert_ok();
+    app.post("/lookup")
+        .form([("domain", "example.net")])
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_see("Example Registrar");
+    app.get("/")
+        .await
+        .assert_ok()
+        .assert_dont_see("Recent lookups");
     let _ = std::fs::remove_dir(&directory);
+}
+
+#[tokio::test]
+async fn public_form_lookups_are_listed_newest_first_and_others_count_nowhere() {
+    let registry = Registry::start().await;
+    let app = app(&registry);
+    app.freeze_time();
+    app.get("/")
+        .await
+        .assert_ok()
+        .assert_dont_see("Recent lookups");
+
+    app.submit("https://www.example.net/page", false)
+        .await
+        .assert_status(303)
+        .assert_redirect_to("/lookup/example.net")
+        .assert_session_has("lookup", json!({"domain": "example.net", "private": false}));
+    assert!(
+        app.recent().await.is_empty(),
+        "the redirect alone counts nowhere"
+    );
+    let result = app
+        .post("/lookup")
+        .form([("domain", "example.net")])
+        .follow_redirects()
+        .await;
+    result
+        .assert_ok()
+        .assert_see("Example Registrar")
+        .assert_see_html(r#"<input name="private" type="checkbox">"#);
+    app.travel(1.second());
+    app.post("/lookup")
+        .form([("domain", "example.li")])
+        .follow_redirects()
+        .await
+        .assert_ok();
+    assert_eq!(app.recent().await, ["example.li", "example.net"]);
+    app.travel(1.second());
+
+    // Refreshes, shared links, the GET shortcut, the API and failed lookups count nowhere.
+    app.get("/lookup/example.net")
+        .with_cookies_from(&result)
+        .await
+        .assert_ok();
+    app.get("/lookup?domain=example.net")
+        .follow_redirects()
+        .await
+        .assert_ok();
+    app.get(format!("{API}?domain=example.net"))
+        .await
+        .assert_ok();
+    app.post("/lookup")
+        .form([("domain", "missing.com")])
+        .follow_redirects()
+        .await
+        .assert_status(404);
+    assert_eq!(app.recent().await, ["example.li", "example.net"]);
+
+    app.travel(1.second());
+    app.post("/lookup")
+        .form([("domain", "example.net")])
+        .follow_redirects()
+        .await;
+    assert_eq!(app.recent().await, ["example.net", "example.li"]);
+    let home = app.get("/").await;
+    home.assert_ok()
+        .assert_see("Recent lookups")
+        .assert_see_in_order(&["example.net", "example.li"])
+        .assert_see_html(r#"<a href="/lookup/example.net">example.net</a><time datetime=""#);
+    let html = home.text();
+    let time = html
+        .split(r#"<time datetime=""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap();
+    assert!(time.ends_with('Z') && time.len() == 20, "{time}");
+    assert!(html.contains(&format!(">{time}</time>")));
+}
+
+#[tokio::test]
+async fn private_form_lookups_stay_out_of_the_list_and_tick_the_box_once() {
+    let registry = Registry::start().await;
+    let app = app(&registry);
+    app.submit("example.net", true)
+        .await
+        .assert_redirect_to("/lookup/example.net")
+        .assert_session_has("lookup", json!({"domain": "example.net", "private": true}));
+    let result = app
+        .post("/lookup")
+        .form([("domain", "example.net"), ("private", "on")])
+        .follow_redirects()
+        .await;
+    result
+        .assert_ok()
+        .assert_see_html(r#"<input name="private" type="checkbox" checked>"#);
+    app.get("/lookup/example.net")
+        .with_cookies_from(&result)
+        .await
+        .assert_ok()
+        .assert_see_html(r#"<input name="private" type="checkbox">"#);
+    assert!(app.recent().await.is_empty());
+    assert_eq!(
+        app.snapshots().await.len(),
+        1,
+        "private lookups still feed the history"
+    );
+    app.get("/").await.assert_dont_see("example.net");
+}
+
+#[tokio::test]
+async fn a_lookup_submitted_in_another_tab_never_makes_a_private_one_public() {
+    let registry = Registry::start().await;
+    let app = app(&registry);
+    let private = app.submit("example.li", true).await;
+    let public = app
+        .post("/lookup")
+        .with_cookies_from(&private)
+        .form([("domain", "example.net")])
+        .await;
+    public.assert_redirect_to("/lookup/example.net");
+    app.get("/lookup/example.li")
+        .with_cookies_from(&public)
+        .await
+        .assert_ok();
+    assert!(app.recent().await.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_submissions_go_back_to_the_form_with_the_input_and_the_privacy_choice() {
+    let registry = Registry::start().await;
+    let app = app(&registry);
+    for (input, message) in [
+        ("", "Enter a domain name or URL."),
+        ("localhost", "Enter a valid domain name or URL"),
+    ] {
+        for private in [true, false] {
+            let mut form = vec![("domain", input)];
+            if private {
+                form.push(("private", "on"));
+            }
+            // Sent from a result page, so going back would show that page's record under the error.
+            app.post("/lookup")
+                .from("/lookup/example.org")
+                .form(form.clone())
+                .await
+                .assert_redirect_to("/")
+                .assert_invalid_messages(&[("domain", message)])
+                .assert_session_missing("lookup");
+            let checkbox = if private {
+                r#"<input name="private" type="checkbox" checked>"#
+            } else {
+                r#"<input name="private" type="checkbox">"#
+            };
+            app.post("/lookup")
+                .from("/lookup/example.org")
+                .form(form)
+                .follow_redirects()
+                .await
+                .assert_ok()
+                .assert_see_in_order(&["Invalid input", message])
+                .assert_see_html(&format!(r#"value="{input}""#))
+                .assert_see_html(r#"aria-describedby="lookup-error" aria-invalid="true""#)
+                .assert_see_html(checkbox);
+        }
+    }
+    assert!(registry.paths().is_empty());
+    assert!(app.recent().await.is_empty());
+}
+
+#[tokio::test]
+async fn submissions_failing_the_csrf_check_open_the_result_without_counting() {
+    let registry = Registry::start().await;
+    let app = app(&registry);
+    let home = app.get("/").header("sec-fetch-site", "none").await;
+    let html = home.text();
+    let token = html
+        .split(r#"name="_token" value=""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+
+    for private in [false, true] {
+        let mut form = vec![("domain", "www.example.net"), ("_token", "expired")];
+        if private {
+            form.push(("private", "on"));
+        }
+        app.post("/lookup")
+            .header("sec-fetch-site", "cross-site")
+            .with_cookies_from(&home)
+            .form(form)
+            .await
+            .assert_status(303)
+            .assert_redirect_to("/lookup/example.net")
+            .assert_session_missing("lookup");
+    }
+    app.post("/lookup")
+        .header("sec-fetch-site", "cross-site")
+        .form([("domain", "localhost")])
+        .await
+        .assert_status(403);
+    assert!(app.recent().await.is_empty());
+
+    app.post("/lookup")
+        .header("sec-fetch-site", "cross-site")
+        .with_cookies_from(&home)
+        .form([("domain", "example.net"), ("_token", token.as_str())])
+        .await
+        .assert_redirect_to("/lookup/example.net")
+        .assert_session_has("lookup", json!({"domain": "example.net", "private": false}));
+}
+
+#[tokio::test]
+async fn the_list_keeps_the_ten_latest_domains_once_each() {
+    let registry = Registry::start().await;
+    let app = app(&registry);
+    app.get("/up").await.assert_ok();
+    let record = async |domain: String| {
+        // A millisecond apart, so the order relies on sub-second precision.
+        app.travel(1.millisecond());
+        app.scope(async || crate::app::services::recent_lookups::record(&domain).await)
+            .await;
+    };
+    for index in 0..12 {
+        record(format!("domain-{index}.com")).await;
+    }
+    record("domain-3.com".to_owned()).await;
+    let expected: Vec<String> = [3, 11, 10, 9, 8, 7, 6, 5, 4, 2]
+        .into_iter()
+        .map(|index| format!("domain-{index}.com"))
+        .collect();
+    assert_eq!(app.recent().await, expected);
 }
