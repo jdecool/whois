@@ -5,10 +5,10 @@ use laravel::validation::{InvalidInput, invalid};
 use laravel::view::View;
 use serde::Serialize;
 
-use crate::app::http::requests::domain_lookup::{Search, Submission, Submitted};
-use crate::app::models::PublicLookup;
-use crate::app::services::rdap::{self, RdapClient, Registration};
-use crate::app::services::{recent_lookups, registration_history};
+use crate::http::requests::domain_lookup::{Search, Submission, Submitted};
+use crate::models::PublicLookup;
+use crate::services::rdap::{self, RdapClient, Registration};
+use crate::services::{recent_lookups, registration_history};
 
 #[derive(Default, Serialize)]
 struct Page<'a> {

@@ -3,10 +3,10 @@ use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 use serde_json::json;
 
-use crate::app::http::requests::domain_lookup::{Search, repeats_domain};
-use crate::app::http::resources::registration::RegistrationResource;
-use crate::app::services::rdap::{self, LookupError, RdapClient};
-use crate::app::services::registration_history;
+use crate::http::requests::domain_lookup::{Search, repeats_domain};
+use crate::http::resources::registration::RegistrationResource;
+use crate::services::rdap::{self, LookupError, RdapClient};
+use crate::services::registration_history;
 
 pub(crate) async fn show(
     client: Inject<RdapClient>,

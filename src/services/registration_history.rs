@@ -2,7 +2,7 @@ use laravel::db;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::app::services::rdap::{Event, Registration};
+use crate::services::rdap::{Event, Registration};
 
 // Registries refresh this date on every answer, so it never marks a registration change.
 const DATABASE_UPDATE: &str = "last update of RDAP database";

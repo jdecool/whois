@@ -1,7 +1,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::app::services::rdap::Registration;
+use crate::services::rdap::Registration;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

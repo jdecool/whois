@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use laravel::container::singleton;
 use laravel::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -123,6 +124,11 @@ pub struct RdapClient {
     bootstrap_url: String,
     directory: Mutex<Option<Directory>>,
     unlisted: HashMap<String, Vec<Url>>,
+}
+
+#[singleton]
+async fn rdap_client() -> laravel::Result<RdapClient> {
+    Ok(RdapClient::new()?)
 }
 
 impl RdapClient {

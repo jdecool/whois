@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_rustls::{TlsAcceptor, rustls};
 
-use crate::app::services::rdap::RdapClient;
+use crate::services::rdap::RdapClient;
 
 pub(super) struct Registry {
     base: String,

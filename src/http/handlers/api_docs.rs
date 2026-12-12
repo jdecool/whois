@@ -9,6 +9,6 @@ pub(crate) async fn index() -> View {
 pub(crate) async fn openapi() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
-        include_str!("../../../../docs/openapi.yaml"),
+        include_str!("../../../docs/openapi.yaml"),
     )
 }
