@@ -28,18 +28,18 @@ pub(crate) async fn show(
             let message = errors.errors().values().flatten().next();
             return Ok(api_error(
                 invalid,
-                message.map_or(invalid.message(), String::as_str),
+                message.map_or(&invalid.to_string(), String::as_str),
             ));
         }
     };
 
     let domain = match rdap::registered_domain(&search.domain) {
         Ok(domain) => domain,
-        Err(error) => return Ok(api_error(error, error.message())),
+        Err(error) => return Ok(api_error(error, &error.to_string())),
     };
     let registration = match client.lookup(&domain).await {
         Ok(registration) => registration,
-        Err(error) => return Ok(api_error(error, error.message())),
+        Err(error) => return Ok(api_error(error, &error.to_string())),
     };
     registration_history::record(&domain, &registration).await;
 

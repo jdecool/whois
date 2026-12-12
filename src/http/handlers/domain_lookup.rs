@@ -16,7 +16,7 @@ struct Page<'a> {
     domain: &'a str,
     registration: Option<Registration>,
     /// Why the lookup of a valid domain failed; invalid input goes through the error bag instead.
-    failure: Option<&'a str>,
+    failure: Option<String>,
     private: bool,
     recent: Vec<PublicLookup>,
 }
@@ -51,7 +51,7 @@ pub(crate) async fn search(request: Request) -> laravel::Result<Response> {
 pub(crate) async fn submit(Valid(submission): Valid<Submission>) -> laravel::Result<Response> {
     let domain = match rdap::registered_domain(&submission.domain) {
         Ok(domain) => domain,
-        Err(error) => invalid!(domain => error.message()),
+        Err(error) => invalid!(domain => error.to_string()),
     };
     let path = result_path(&domain);
     let submitted = Submitted {
@@ -145,7 +145,7 @@ pub(crate) async fn show(
             let page = page(Page {
                 input: &domain,
                 domain: &domain,
-                failure: Some(error.message()),
+                failure: Some(error.to_string()),
                 private,
                 ..Page::default()
             });
@@ -156,7 +156,7 @@ pub(crate) async fn show(
 
 /// The form showing why the input names no domain that can be looked up.
 fn invalid_page(input: &str, error: rdap::LookupError) -> Response {
-    let errors = InvalidInput::new().with("domain", error.message());
+    let errors = InvalidInput::new().with("domain", error.to_string());
     let page = page(Page {
         input,
         ..Page::default()
