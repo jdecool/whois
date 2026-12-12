@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use laravel::container::singleton;
+use laravel::errors::Status;
 use laravel::http::StatusCode;
 use laravel::http::client::{Client, PendingRequest, reqwest};
 use laravel::stream::TryStreamExt;
@@ -21,33 +22,27 @@ const UNLISTED_SERVICES: &[(&str, &str)] = &[
     ("li", "https://rdap.nic.li/"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, Status)]
 pub enum LookupError {
+    #[error("Enter a valid domain name or URL, such as example.com.")]
+    #[status(400)]
     InvalidDomain,
+    #[error("No known HTTPS RDAP service answers for this extension.")]
+    #[status(422)]
     UnsupportedExtension,
+    #[error("The RDAP service found no record for this domain.")]
+    #[status(404)]
     NotFound,
+    #[error("The RDAP service is temporarily unavailable. Try again in a moment.")]
+    #[status(502)]
     Unavailable,
 }
 
 impl LookupError {
+    /// The status that `#[status]` registers with the error handler, for the pages and API errors
+    /// that render a lookup error with more than its message.
     pub fn status(self) -> StatusCode {
-        match self {
-            Self::InvalidDomain => StatusCode::BAD_REQUEST,
-            Self::UnsupportedExtension => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::NotFound => StatusCode::NOT_FOUND,
-            Self::Unavailable => StatusCode::BAD_GATEWAY,
-        }
-    }
-
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::InvalidDomain => "Enter a valid domain name or URL, such as example.com.",
-            Self::UnsupportedExtension => "No known HTTPS RDAP service answers for this extension.",
-            Self::NotFound => "The RDAP service found no record for this domain.",
-            Self::Unavailable => {
-                "The RDAP service is temporarily unavailable. Try again in a moment."
-            }
-        }
+        laravel::Error::from(self).status()
     }
 }
 
