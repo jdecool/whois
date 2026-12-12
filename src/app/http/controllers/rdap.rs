@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::app::http::requests::domain_lookup::{api_input, validate_input};
 use crate::app::http::resources::registration::RegistrationResource;
 use crate::app::services::rdap::{self, LookupError, RdapClient};
+use crate::app::services::registration_history;
 
 pub(crate) async fn show(
     client: Inject<RdapClient>,
@@ -39,6 +40,7 @@ pub(crate) async fn show(
         Ok(registration) => registration,
         Err(error) => return Ok(api_error(error, error.message())),
     };
+    registration_history::record(&domain, &registration).await;
 
     Ok(Json(RegistrationResource::new(domain, registration)).into_response())
 }

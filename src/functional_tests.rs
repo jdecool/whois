@@ -1,23 +1,65 @@
 mod registry;
 
+use std::ops::Deref;
+
 use laravel::Application;
-use laravel::testing::{MakesHttpRequests, TestResponse};
-use serde_json::json;
+use laravel::db::{self, col};
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse};
+use laravel::time::Timestamp;
+use serde_json::{Value, json};
 
 use crate::{app::services::rdap::RdapClient, application};
 use registry::Registry;
 
 const API: &str = "/api/v1/rdap";
-const BASE_URL: &str = "127.0.0.1:8000";
 
-fn app(registry: &Registry) -> Application {
-    application(
-        Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .with_env("APP_URL", format!("http://{BASE_URL}")),
-        BASE_URL.parse().unwrap(),
-        registry.client(),
-    )
+struct TestApp {
+    app: Application,
+}
+
+impl Deref for TestApp {
+    type Target = Application;
+
+    fn deref(&self) -> &Application {
+        &self.app
+    }
+}
+
+impl TestApp {
+    async fn snapshots(&self) -> Vec<(String, Value)> {
+        self.scope(async || {
+            db::table("registration_snapshots")
+                .select(["domain", "fields"])
+                .order_by("id")
+                .get()
+                .await
+                .unwrap()
+        })
+        .await
+    }
+}
+
+/// A test application whose database is the SQLite file at `path`.
+fn configure(path: &std::path::Path) -> ApplicationBuilder {
+    with_database_url(&format!("sqlite://{}?mode=rwc", path.display()))
+}
+
+fn with_database_url(url: &str) -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("APP_URL", "http://127.0.0.1:8000")
+        .with_env("DATABASE_URL", url)
+}
+
+/// An application whose migrated database rolls back what the test wrote.
+fn app(registry: &Registry) -> TestApp {
+    // In memory, each test migrates a database of its own: numbered file copies are shared between
+    // tests, and a test could reuse one before the previous test's rollback released it.
+    let builder = with_database_url("sqlite::memory:").refresh_database();
+    TestApp {
+        app: application(builder, registry.client()).create(),
+    }
 }
 
 fn assert_api_error(response: &TestResponse, status: u16, code: &str, message: &str) {
@@ -285,4 +327,99 @@ async fn web_routes_validate_redirect_and_serve_embedded_assets() {
         .await
         .assert_status(404)
         .assert_see("The RDAP service found no record for this domain.");
+}
+
+#[tokio::test]
+async fn successful_web_and_api_lookups_record_a_snapshot_only_when_the_registration_changes() {
+    let registry = Registry::start().await;
+    let app = app(&registry);
+    // SQLite keeps timestamps to the microsecond, and some clocks tick in nanoseconds.
+    app.freeze_second();
+    app.get("/lookup/example.net").await.assert_ok();
+    app.get("/lookup/example.net").await.assert_ok();
+    app.get(format!("{API}?domain=example.net"))
+        .await
+        .assert_ok();
+    app.get(format!("{API}?domain=www.example.li"))
+        .await
+        .assert_ok();
+    for failed in [
+        "/lookup/missing.com",
+        "/lookup/broken.com",
+        "/lookup/localhost",
+    ] {
+        app.get(failed).await;
+    }
+    app.get(format!("{API}?domain=missing.com")).await;
+
+    let fields = json!({
+        "handle": "EXAMPLE-001",
+        "registrar": "Example Registrar",
+        "statuses": ["active"],
+        "nameservers": ["ns1.example.net", "ns2.example.net"],
+        "events": [{"eventAction": "registration", "eventDate": "2020-01-01T00:00:00Z"}]
+    });
+    assert_eq!(
+        app.snapshots().await,
+        [
+            ("example.net".to_owned(), fields.clone()),
+            ("example.li".to_owned(), fields),
+        ]
+    );
+    let (rdap, captured_at): (Value, Timestamp) = app
+        .scope(async || {
+            db::table("registration_snapshots")
+                .select(["rdap", "captured_at"])
+                .filter(col("domain").eq("example.net"))
+                .first()
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+    assert_eq!(rdap, registry::record());
+    assert_eq!(
+        captured_at,
+        app.scope(async || laravel::now().timestamp()).await
+    );
+}
+
+#[tokio::test]
+async fn a_changed_registration_adds_a_snapshot_and_migrating_again_keeps_it() {
+    let registry = Registry::start().await;
+    let app = app(&registry);
+    app.get("/lookup/example.net").await.assert_ok();
+    let mut changed = app
+        .resolve::<RdapClient>()
+        .await
+        .lookup("example.net")
+        .await
+        .unwrap();
+    changed.statuses.push("client hold".to_owned());
+    app.scope(async || {
+        crate::app::services::registration_history::record("example.net", &changed).await;
+        crate::app::services::registration_history::record("example.net", &changed).await;
+    })
+    .await;
+    app.command("migrate --force").await.assert_successful();
+    let snapshots = app.snapshots().await;
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[1].1["statuses"], json!(["active", "client hold"]));
+}
+
+#[tokio::test]
+async fn lookups_still_succeed_when_the_database_is_unusable() {
+    let registry = Registry::start().await;
+    let directory =
+        std::env::temp_dir().join(format!("whois-rdap-test-dir-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let app = application(configure(&directory), registry.client()).create();
+    app.get("/lookup/example.net")
+        .await
+        .assert_ok()
+        .assert_see("Example Registrar");
+    app.get(format!("{API}?domain=example.net"))
+        .await
+        .assert_ok();
+    let _ = std::fs::remove_dir(&directory);
 }
