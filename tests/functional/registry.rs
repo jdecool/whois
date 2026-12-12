@@ -53,7 +53,7 @@ fn respond(request: &Request) -> FakeResponse {
             json!({"services": [
                 [["com", "net"], [format!("{REGISTRY}/primary/"), format!("{REGISTRY}/backup/")]],
                 [["org"], ["http://rdap.registry.test/insecure/"]],
-                [["ch"], [format!("{REGISTRY}/ch/")]]
+                [["ch"], [format!("{REGISTRY}/ch")]]
             ]})
             .to_string(),
         ),

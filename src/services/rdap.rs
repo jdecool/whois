@@ -199,16 +199,13 @@ impl RdapClient {
 
     pub async fn lookup(&self, domain: &str) -> Result<Registration, LookupError> {
         let (_, extension) = domain.rsplit_once('.').ok_or(LookupError::InvalidDomain)?;
-        for mut endpoint in self.endpoints(extension).await? {
-            let Ok(mut path) = endpoint.path_segments_mut() else {
-                continue;
-            };
-            path.pop_if_empty().push("domain").push(domain);
-            drop(path);
+        for endpoint in self.endpoints(extension).await? {
             let source = endpoint.host_str().unwrap_or_default().to_owned();
             let request = self
                 .http
-                .get(endpoint)
+                .base_url(endpoint)
+                .get("domain/{domain}")
+                .url_parameters([("domain", domain)])
                 .accept("application/rdap+json, application/json");
             let Some((status, body)) = fetch(request).await else {
                 continue;
