@@ -5,6 +5,7 @@ use laravel::view::View;
 
 use crate::app::http::requests::domain_lookup::{Search, validate_input};
 use crate::app::services::rdap::{self, RdapClient, Registration};
+use crate::app::services::registration_history;
 
 pub(crate) async fn home() -> View {
     page("", "", None, None)
@@ -50,7 +51,10 @@ pub(crate) async fn show(
     }
 
     match client.lookup(&domain).await {
-        Ok(registration) => page(&domain, &domain, Some(registration), None).into_response(),
+        Ok(registration) => {
+            registration_history::record(&domain, &registration).await;
+            page(&domain, &domain, Some(registration), None).into_response()
+        }
         Err(error) => (
             error.status(),
             page(&domain, &domain, None, Some(error.message())),

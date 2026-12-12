@@ -20,7 +20,10 @@ DOCKER_PLATFORM ?= linux/arm64
 .DEFAULT_GOAL := help
 
 .PHONY: run compile compile-all compile-macos compile-linux help
-run: ## Build for this machine and start the server on http://127.0.0.1:8000
+run: ## Build for this machine, migrate whois.sqlite and start the server on http://127.0.0.1:8000
+	@# `key:generate` creates `.env` from `.env.example`, and refuses to replace a key.
+	@grep -qs '^APP_KEY=.' .env || cargo run --locked --release -- key:generate
+	cargo run --locked --release -- migrate --force
 	cargo run --locked --release
 
 compile: compile-all

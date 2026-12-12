@@ -1,29 +1,31 @@
 mod app;
+mod config;
 #[cfg(test)]
 mod functional_tests;
 mod routes;
 
 use app::services::rdap::RdapClient;
 use laravel::{Application, foundation::ApplicationBuilder};
-use std::net::SocketAddr;
+use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let address: SocketAddr = std::env::var("WHOIS_LISTEN")
-        .unwrap_or_else(|_| "127.0.0.1:8000".into())
-        .parse()?;
-    application(Application::configure(), address, RdapClient::new()?)
-        .serve(address)
-        .await?;
-    Ok(())
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+fn main() -> ExitCode {
+    match RdapClient::new() {
+        Ok(rdap) => application(Application::configure(), rdap).run(),
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
-fn application(builder: ApplicationBuilder, address: SocketAddr, rdap: RdapClient) -> Application {
+fn application(builder: ApplicationBuilder, rdap: RdapClient) -> ApplicationBuilder {
     builder
-        .with_config(move |config, env| {
-            if env.get::<String>("APP_URL").is_none() {
-                config.app.url = format!("http://{address}");
-            }
+        .with_migrations(migrations())
+        .with_config(|config, env| {
+            // Laravel discovers config sections only in a crate named `app`, and this one is a binary.
+            config.discover(env!("CARGO_CRATE_NAME"), env);
         })
         .with_services(move |services| {
             services.instance(rdap);
@@ -36,5 +38,4 @@ fn application(builder: ApplicationBuilder, address: SocketAddr, rdap: RdapClien
             routing.health("/up").routes(routes::web::register);
             routing.api(routes::api::register);
         })
-        .create()
 }
